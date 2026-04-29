@@ -9,6 +9,117 @@ pub enum WorkspaceStatus {
     Waiting,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowPhase {
+    #[default]
+    #[serde(alias = "idle")]
+    Todo,
+    Brainstorming,
+    PrdCreation,
+    PrdSplitting,
+    Implementation,
+    PrSubmission,
+    PrReview,
+    Completion,
+}
+
+impl WorkflowPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorkflowPhase::Todo => "todo",
+            WorkflowPhase::Brainstorming => "brainstorming",
+            WorkflowPhase::PrdCreation => "prd_creation",
+            WorkflowPhase::PrdSplitting => "prd_splitting",
+            WorkflowPhase::Implementation => "implementation",
+            WorkflowPhase::PrSubmission => "pr_submission",
+            WorkflowPhase::PrReview => "pr_review",
+            WorkflowPhase::Completion => "completion",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "todo" | "idle" => WorkflowPhase::Todo,
+            "brainstorming" => WorkflowPhase::Brainstorming,
+            "prd_creation" => WorkflowPhase::PrdCreation,
+            "prd_splitting" => WorkflowPhase::PrdSplitting,
+            "implementation" => WorkflowPhase::Implementation,
+            "pr_submitted" | "pr_submission" => WorkflowPhase::PrSubmission,
+            "pr_review" => WorkflowPhase::PrReview,
+            "completion" => WorkflowPhase::Completion,
+            _ => WorkflowPhase::Todo,
+        }
+    }
+
+    /// Returns the next valid phase.
+    pub fn next_phase(&self, _skip_wireframe: bool) -> Option<WorkflowPhase> {
+        match self {
+            WorkflowPhase::Todo => Some(WorkflowPhase::Brainstorming),
+            WorkflowPhase::Brainstorming => Some(WorkflowPhase::PrdCreation),
+            WorkflowPhase::PrdCreation => Some(WorkflowPhase::PrdSplitting),
+            WorkflowPhase::PrdSplitting => Some(WorkflowPhase::Implementation),
+            WorkflowPhase::Implementation => Some(WorkflowPhase::PrSubmission),
+            WorkflowPhase::PrSubmission => Some(WorkflowPhase::PrReview),
+            WorkflowPhase::PrReview => Some(WorkflowPhase::Completion),
+            WorkflowPhase::Completion => None,
+        }
+    }
+
+    /// Returns the lane this phase belongs to.
+    pub fn lane(&self) -> &'static str {
+        match self {
+            WorkflowPhase::Todo => "backlog",
+            WorkflowPhase::Brainstorming => "plan",
+            WorkflowPhase::PrdCreation => "plan",
+            WorkflowPhase::PrdSplitting => "build",
+            WorkflowPhase::Implementation => "build",
+            WorkflowPhase::PrSubmission => "pr_submitted",
+            WorkflowPhase::PrReview => "review",
+            WorkflowPhase::Completion => "done",
+        }
+    }
+
+    /// Returns all valid phases from this point forward.
+    pub fn valid_future_phases(&self, skip_wireframe: bool) -> Vec<WorkflowPhase> {
+        let mut phases = Vec::new();
+        let mut current = *self;
+        while let Some(next) = current.next_phase(skip_wireframe) {
+            phases.push(next);
+            current = next;
+        }
+        phases
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskType {
+    #[default]
+    Feature,
+    Bug,
+    Improvement,
+}
+
+impl TaskType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TaskType::Feature => "feature",
+            TaskType::Bug => "bug",
+            TaskType::Improvement => "improvement",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "feature" => TaskType::Feature,
+            "bug" => TaskType::Bug,
+            "improvement" => TaskType::Improvement,
+            _ => TaskType::Feature,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentProvider {
@@ -24,6 +135,10 @@ pub struct RepoInfo {
     pub gh_profile: Option<String>,
     #[serde(default)]
     pub default_branch: Option<String>,
+    #[serde(default)]
+    pub is_workflow_workspace: bool,
+    #[serde(default)]
+    pub workflow_state_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,17 +169,32 @@ pub struct WorkspaceInfo {
     #[serde(default)]
     pub custom_branch: bool,
     #[serde(default)]
-    pub provider_override: Option<AgentProvider>,
-    #[serde(default)]
     pub source_pr: Option<SourcePr>,
     #[serde(default)]
     pub source_prs: Option<Vec<SourcePr>>,
     #[serde(default)]
     pub base_branch: Option<String>,
-}
-
-pub fn effective_provider(ws: &WorkspaceInfo, settings: &RepoSettings) -> AgentProvider {
-    ws.provider_override.unwrap_or(settings.agent_provider)
+    // Workflow fields
+    #[serde(default)]
+    pub phase: WorkflowPhase,
+    #[serde(default)]
+    pub task_type: TaskType,
+    #[serde(default)]
+    pub prd_url: Option<String>,
+    #[serde(default)]
+    pub skip_wireframe: bool,
+    #[serde(default)]
+    pub feature_slug: String,
+    #[serde(default)]
+    pub jj_workspace_path: Option<PathBuf>,
+    /// Phase status from `.workflow-state.json` (e.g., "idle", "inprogress",
+    /// "completed"). Synced by `workflow_watcher`. Used by the UI to tell
+    /// "waiting because phase done" from "waiting because needs user action".
+    #[serde(default)]
+    pub phase_status: Option<String>,
+    /// Deprecated: kept for backward compat with staging workspace creation.
+    #[serde(default)]
+    pub provider_override: Option<AgentProvider>,
 }
 
 pub struct AgentHandle {
@@ -79,14 +209,11 @@ pub struct NamedScript {
     pub command: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoSettings {
     #[serde(default)]
     pub setup_script: String,
-    /// Deprecated: migrated to run_scripts on load. Kept for backward compat deserialization.
-    #[serde(default, skip_serializing)]
-    run_script: String,
-    #[serde(default)]
+    #[serde(default, alias = "run_script")]
     pub run_scripts: Vec<NamedScript>,
     #[serde(default, alias = "archive_script")]
     pub remove_script: String,
@@ -100,16 +227,37 @@ pub struct RepoSettings {
     pub default_plan: bool,
     #[serde(default)]
     pub system_prompt: String,
-    /// User-configured LSP servers. Merged with built-in defaults at runtime.
-    /// Key is a server id (e.g. "rust", "svelte"). See lsp::types::LspServerConfig.
     #[serde(default)]
     pub lsp_servers: std::collections::HashMap<String, crate::lsp::types::LspServerConfig>,
-    /// User-configured 3rd-party MCP servers. Merged with built-in "korlap" server at agent spawn.
-    /// Key is the server name (e.g. "jira", "slack"). Must not be "korlap".
     #[serde(default)]
     pub mcp_servers: std::collections::HashMap<String, McpServerConfig>,
+    #[serde(default = "default_true")]
+    pub autopilot_auto_approve_plans: bool,
     #[serde(default)]
-    pub agent_provider: AgentProvider,
+    pub autopilot_auto_merge: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for RepoSettings {
+    fn default() -> Self {
+        Self {
+            setup_script: String::new(),
+            run_scripts: Vec::new(),
+            remove_script: String::new(),
+            pr_message: String::new(),
+            review_message: String::new(),
+            default_thinking: false,
+            default_plan: false,
+            system_prompt: String::new(),
+            lsp_servers: std::collections::HashMap::new(),
+            mcp_servers: std::collections::HashMap::new(),
+            autopilot_auto_approve_plans: true,
+            autopilot_auto_merge: false,
+        }
+    }
 }
 
 /// Configuration for a 3rd-party MCP server (stdio or SSE transport).
@@ -137,18 +285,6 @@ pub struct McpServerConfig {
 
 fn default_mcp_type() -> String {
     "stdio".into()
-}
-
-impl RepoSettings {
-    /// Migrate legacy single `run_script` field into `run_scripts` vec.
-    pub fn migrate(&mut self) {
-        if self.run_scripts.is_empty() && !self.run_script.is_empty() {
-            self.run_scripts.push(NamedScript {
-                name: "Run".to_string(),
-                command: std::mem::take(&mut self.run_script),
-            });
-        }
-    }
 }
 
 pub struct TerminalHandle {
@@ -216,6 +352,11 @@ pub struct AppState {
     pub context_agents: HashMap<String, AgentHandle>,
     /// PID of currently running script per workspace, for stop_script.
     pub script_pids: HashMap<String, u32>,
+    /// Workspace IDs whose next-finishing agent session should NOT have its
+    /// captured `session_id` persisted. Set by `kill_setup_agent` to prevent
+    /// the read-thread cleanup from racing the kill and re-inserting a
+    /// session that was killed before claude could flush it to disk.
+    pub discard_next_session: std::collections::HashSet<String>,
 }
 
 impl AppState {
@@ -275,6 +416,65 @@ impl AppState {
             }
         }
 
+        // Sync workspace phases from their .workflow-state.json files on startup.
+        // The persisted workspaces.json may have stale phase data if the agent
+        // updated .workflow-state.json after the last save.
+        let mut phase_sync_needed = false;
+        tracing::info!("Startup phase sync: checking {} workspaces", self.workspaces.len());
+        for ws in self.workspaces.values_mut() {
+            // Check jj_workspace_path first (set after agent discovers JJ workspace),
+            // fall back to worktree_path (repo root) for pre-discovery workspaces.
+            // read_workflow_state expects a directory path and joins .workflow-state.json internally.
+            let ws_dir = ws.jj_workspace_path
+                .as_ref()
+                .unwrap_or(&ws.worktree_path);
+            tracing::info!(
+                "Workspace {} (slug={}): checking {}/.workflow-state.json",
+                ws.id, ws.feature_slug, ws_dir.display()
+            );
+            if let Ok(state_json) = Self::read_workflow_state(ws_dir) {
+                tracing::info!(
+                    "Workspace {} (slug={}): read workflow state, features keys: {:?}",
+                    ws.id, ws.feature_slug,
+                    state_json.get("features").and_then(|f| f.as_object()).map(|f| f.keys().collect::<Vec<_>>())
+                );
+                if let Some(features) = state_json.get("features").and_then(|f| f.as_object()) {
+                    for (slug, feature_val) in features {
+                        if ws.feature_slug == *slug {
+                            if let Some(phase_str) = feature_val.get("phase").and_then(|p| p.as_str()) {
+                                let new_phase = WorkflowPhase::from_str(phase_str);
+                                tracing::info!(
+                                    "Workspace {} (slug={}): current phase={}, file phase={}",
+                                    ws.id, slug, ws.phase.as_str(), phase_str
+                                );
+                                if ws.phase != new_phase {
+                                    tracing::info!(
+                                        "Startup sync: workspace {} (slug={}) phase {} → {}",
+                                        ws.id, slug, ws.phase.as_str(), phase_str
+                                    );
+                                    ws.phase = new_phase;
+                                    phase_sync_needed = true;
+                                }
+                            }
+                            let phase_status = feature_val
+                                .get("phase_status")
+                                .and_then(|p| p.as_str())
+                                .map(|s| s.to_string());
+                            if ws.phase_status != phase_status {
+                                ws.phase_status = phase_status;
+                                phase_sync_needed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                tracing::warn!("Failed to read workflow state for workspace {} (slug={})", ws.id, ws.feature_slug);
+            }
+        }
+        if phase_sync_needed {
+            self.save_workspaces()?;
+        }
+
         // Load session IDs
         let sessions_path = self.data_dir.join("sessions.json");
         if sessions_path.exists() {
@@ -291,12 +491,9 @@ impl AppState {
         let settings_path = self.data_dir.join("repo_settings.json");
         if settings_path.exists() {
             if let Ok(data) = std::fs::read_to_string(&settings_path) {
-                if let Ok(mut settings) =
+                if let Ok(settings) =
                     serde_json::from_str::<HashMap<String, RepoSettings>>(&data)
                 {
-                    for s in settings.values_mut() {
-                        s.migrate();
-                    }
                     self.repo_settings.extend(settings);
                 }
             }
@@ -403,6 +600,20 @@ impl AppState {
             return Err(format!("{} is not a git repository", path.display()));
         }
         Ok(())
+    }
+
+    /// Check if a path is a valid workflow workspace (contains .workflow-state.json)
+    pub fn is_workflow_workspace(path: &Path) -> bool {
+        path.join(".workflow-state.json").exists()
+    }
+
+    /// Read and parse .workflow-state.json from a workflow workspace
+    pub fn read_workflow_state(path: &Path) -> Result<serde_json::Value, String> {
+        let state_path = path.join(".workflow-state.json");
+        let data = std::fs::read_to_string(&state_path)
+            .map_err(|e| format!("Failed to read workflow state: {}", e))?;
+        serde_json::from_str(&data)
+            .map_err(|e| format!("Failed to parse workflow state: {}", e))
     }
 }
 

@@ -8,14 +8,14 @@
   import { ExternalLink, Check, GitPullRequestCreate, GitMerge, ArrowUp, ArrowDown, AlertTriangle, Wrench, Eye, Play, Square, CircleX, MessageSquare, Minus, ChevronUp, ChevronDown, Timer, RefreshCcw, Plus, X, Terminal } from "lucide-svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import ChatPanel from "$lib/components/chat/ChatPanel.svelte";
-  import DiffViewer from "./DiffViewer.svelte";
+  import PrdView from "./PrdView.svelte";
   import FileBrowser from "./FileBrowser.svelte";
   import TerminalView from "./Terminal.svelte";
   import ReviewPill from "./ReviewPill.svelte";
   import ResizeHandle from "../ResizeHandle.svelte";
   import { draggable, resizable, tooltip, type DragOffset } from "$lib/actions";
 
-  export type PanelTab = "diff" | "files";
+  export type PanelTab = "chat" | "prd" | "files";
 
   interface Props {
     activeTab: PanelTab;
@@ -65,11 +65,17 @@
     contextWarning?: boolean;
     terminalPaneVisible?: boolean;
     providerInfoByWorkspace?: SvelteMap<string, ProviderInfo>;
-    onProviderSwitch?: (wsId: string, provider: import("$lib/ipc").AgentProvider) => void;
+    needsHumanReason?: string | null;
+    onResumeAutopilot?: () => void;
+    needsPlanApproval?: boolean;
+    onApprovePlan?: () => void;
+    onAutoAnswer?: () => void;
+    chatInputLocked?: boolean;
+    chatInputLockReason?: string;
   }
 
   let {
-    activeTab = $bindable("diff"),
+    activeTab = $bindable("prd"),
     fileNavigatePath = $bindable(null),
     fileNavigateLine = $bindable(null),
     terminalPaneVisible = $bindable(false),
@@ -116,12 +122,20 @@
     stagingConflictingCount = 0,
     contextWarning = false,
     providerInfoByWorkspace = new SvelteMap(),
-    onProviderSwitch,
+    needsHumanReason = null,
+    onResumeAutopilot,
+    needsPlanApproval = false,
+    onApprovePlan,
+    onAutoAnswer,
+    chatInputLocked = false,
+    chatInputLockReason = "",
   }: Props = $props();
 
   let availableTabs = $derived(
-    isStaging ? ["files"] as const : ["diff", "files"] as const
+    isStaging ? ["files"] as const : ["chat", "prd", "files"] as const
   );
+
+  let chatTabActive = $derived(activeTab === "chat");
 
   let isBusy = $derived(selectedWs?.status === "running" || reviewRunning || operationInProgress);
 
@@ -389,6 +403,36 @@
 <svelte:window onclick={handlePopoverClickOutside} />
 
 <main class="panel">
+  {#if selectedWs && needsPlanApproval}
+    <div class="approve-plan-banner" role="alert">
+      <Check size={14} />
+      <div class="approve-plan-text">
+        <strong>Plan ready</strong>
+        <span class="approve-plan-sub">Agent finished planning. Approve to execute.</span>
+      </div>
+      <button class="approve-plan-btn" onclick={() => onApprovePlan?.()}>
+        Approve plan
+      </button>
+    </div>
+  {/if}
+  {#if selectedWs && needsHumanReason}
+    {@const isQuestion = /question|answer/i.test(needsHumanReason)}
+    <div class="needs-human-banner" role="alert">
+      <AlertTriangle size={14} />
+      <div class="needs-human-text">
+        <strong>Needs you</strong>
+        <span class="needs-human-reason">{needsHumanReason}</span>
+      </div>
+      {#if isQuestion && onAutoAnswer}
+        <button class="resume-btn" onclick={() => onAutoAnswer?.()}>
+          Auto Answer
+        </button>
+      {/if}
+      <button class="resume-btn" onclick={() => onResumeAutopilot?.()}>
+        Resume
+      </button>
+    </div>
+  {/if}
   {#if selectedWs}
     <!-- Unified toolbar: [Diff|Files] + breadcrumb + Run + PR actions + terminal toggle -->
     <div class="action-bar">
@@ -398,20 +442,15 @@
           class:active={activeTab === tab}
           onclick={() => { activeTab = tab as PanelTab; if (tab !== "files") { fileNavigatePath = null; fileNavigateLine = null; } }}
         >
-          {tab.charAt(0).toUpperCase() + tab.slice(1)}
-          {#if tab === "diff" && changeCounts.get(selectedWs.id)}
-            {@const cc = changeCounts.get(selectedWs.id)}
-            {#if cc && (cc.additions > 0 || cc.deletions > 0)}
-              <span class="diff-badge">
-                <span class="diff-add">+{cc.additions}</span>
-                <span class="diff-del">-{cc.deletions}</span>
-              </span>
-            {/if}
-          {/if}
+          {tab === "prd" ? "PRD" : tab.charAt(0).toUpperCase() + tab.slice(1)}
         </button>
       {/each}
 
       <span class="breadcrumb">
+        {#if selectedWs.phase}
+          <span class="phase-badge">{selectedWs.phase.replace("_", " ")}</span>
+          <span class="breadcrumb-sep">›</span>
+        {/if}
         <span class="breadcrumb-branch">{selectedWs.branch}</span>
         <span class="breadcrumb-sep">›</span>
         <span class="breadcrumb-base">{defaultBranch}</span>
@@ -581,17 +620,14 @@
       </div>
     {/if}
     <div class="tab-content">
-      <!-- Left pane: Diff / Files -->
-      <div class="content-left">
+      <!-- Left pane: Diff / Files (hidden when chat tab is active) -->
+      <div class="content-left" style:display={chatTabActive ? "none" : undefined}>
         <div class="content-left-body">
           {#if selectedWs}
-            <div class="ws-tab-container active-layer" style:display={activeTab === "diff" ? undefined : "none"}>
-              <DiffViewer
+            <div class="ws-tab-container active-layer" style:display={activeTab === "prd" ? undefined : "none"}>
+              <PrdView
                 workspaceId={selectedWs.id}
-                refreshTrigger={diffRefreshTrigger}
-                onQuote={onDiffQuote}
-                onOpenFile={(path) => { fileNavigatePath = path; activeTab = "files"; }}
-                onGoToLine={(path, line) => { fileNavigatePath = path; fileNavigateLine = line; activeTab = "files"; }}
+                featureSlug={selectedWs.feature_slug}
               />
             </div>
             <div class="ws-tab-container active-layer" style:display={activeTab === "files" ? undefined : "none"}>
@@ -675,7 +711,7 @@
         {@const isActive = ws.id === selectedWsId}
         {@const isAgentRunning = ws.status === "running"}
         {#if isActive}
-          {#if !chatExpanded}
+          {#if !chatExpanded && !chatTabActive}
             <!-- Collapsed pill -->
             {@const agentTask = agentTaskByWorkspace.get(ws.id)}
             <button
@@ -698,20 +734,21 @@
           <div
             class="chat-overlay"
             class:panel-focused={focusedPanel === "chat"}
-            style:display={chatExpanded ? undefined : 'none'}
+            class:chat-embedded={chatTabActive}
+            style:display={chatTabActive || chatExpanded ? undefined : 'none'}
             onmousedown={() => { focusedPanel = "chat"; }}
-            use:draggable={{ handle: ".chat-overlay-header", offset: chatDragOffset, onDrag: (o) => { chatDragOffset = o; } }}
-            use:resizable={{ minWidth: 380, minHeight: 280, onResizeStart: onChatResizeStart, onResize: onChatResize }}
-            style:width={chatSize ? `${chatSize.w}px` : undefined}
-            style:height={chatSize ? `${chatSize.h}px` : undefined}
+            use:draggable={{ handle: ".chat-overlay-header", offset: chatTabActive ? { x: 0, y: 0 } : chatDragOffset, onDrag: (o) => { if (!chatTabActive) chatDragOffset = o; } }}
+            use:resizable={{ minWidth: 380, minHeight: 280, onResizeStart: chatTabActive ? () => {} : onChatResizeStart, onResize: chatTabActive ? () => {} : onChatResize }}
+            style:width={chatTabActive ? undefined : (chatSize ? `${chatSize.w}px` : undefined)}
+            style:height={chatTabActive ? undefined : (chatSize ? `${chatSize.h}px` : undefined)}
           >
-            <div class="chat-overlay-header">
+            <div class="chat-overlay-header" style:display={chatTabActive ? "none" : undefined}>
               <span class="chat-overlay-title">
                 <MessageSquare size={13} strokeWidth={2} />
                 Chat
               </span>
               <div class="chat-overlay-actions">
-                {#if chatDragOffset.x || chatDragOffset.y || chatSize}
+                {#if !chatTabActive && (chatDragOffset.x || chatDragOffset.y || chatSize)}
                   <button
                     class="chat-overlay-btn"
                     onclick={() => { chatDragOffset = { x: 0, y: 0 }; chatSize = null; }}
@@ -720,13 +757,15 @@
                     <RefreshCcw size={12} />
                   </button>
                 {/if}
-                <button
-                  class="chat-overlay-btn"
-                  onclick={() => onChatExpandedChange(false)}
-                  use:tooltip={{ text: "Collapse chat", shortcut: "⌘J" }}
-                >
-                  <Minus size={14} />
-                </button>
+                {#if !chatTabActive}
+                  <button
+                    class="chat-overlay-btn"
+                    onclick={() => onChatExpandedChange(false)}
+                    use:tooltip={{ text: "Collapse chat", shortcut: "⌘J" }}
+                  >
+                    <Minus size={14} />
+                  </button>
+                {/if}
               </div>
             </div>
             <div class="chat-overlay-body">
@@ -739,6 +778,8 @@
                 queue={getQueueItems(ws.id)}
                 {contextWarning}
                 providerInfo={providerInfoByWorkspace.get(ws.id) ?? null}
+                inputLocked={ws.id === selectedWsId && chatInputLocked}
+                inputLockReason={chatInputLockReason}
                 onSend={(prompt, images, mentions, planMode) => onSend(prompt, images, mentions, planMode)}
                 onSendImmediate={(prompt) => onSendImmediate(prompt)}
                 {onStop}
@@ -750,7 +791,6 @@
                 onExecutePlan={() => onExecutePlan(ws.id)}
                 onMentionClick={(path) => { fileNavigatePath = path; activeTab = "files"; }}
                 onReady={(api) => onChatReady(ws.id, api)}
-                onProviderSwitch={onProviderSwitch ? (provider) => onProviderSwitch(ws.id, provider) : undefined}
               />
             </div>
           </div>
@@ -799,6 +839,90 @@
     min-width: 0;
   }
 
+  .approve-plan-banner {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.5rem 0.75rem;
+    background: color-mix(in srgb, #10b981 12%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, #10b981 30%, transparent);
+    color: var(--text-primary);
+    font-size: 0.75rem;
+  }
+  .approve-plan-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    flex: 1;
+    min-width: 0;
+  }
+  .approve-plan-text strong {
+    font-weight: 600;
+    color: #10b981;
+  }
+  .approve-plan-sub {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .approve-plan-btn {
+    padding: 0.3rem 0.6rem;
+    background: #10b981;
+    color: #052e25;
+    border: none;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .approve-plan-btn:hover {
+    filter: brightness(1.1);
+  }
+
+  .needs-human-banner {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.5rem 0.75rem;
+    background: color-mix(in srgb, #ef4444 12%, transparent);
+    border-bottom: 1px solid color-mix(in srgb, #ef4444 30%, transparent);
+    color: var(--text-primary);
+    font-size: 0.75rem;
+  }
+  .needs-human-text {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    flex: 1;
+    min-width: 0;
+  }
+  .needs-human-text strong {
+    font-weight: 600;
+    color: #ef4444;
+  }
+  .needs-human-reason {
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .resume-btn {
+    padding: 0.3rem 0.6rem;
+    background: var(--accent);
+    color: var(--bg-base);
+    border: none;
+    border-radius: 4px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .resume-btn:hover {
+    filter: brightness(1.1);
+  }
+
   .panel-empty {
     flex: 1;
     display: flex;
@@ -845,6 +969,18 @@
 
   .breadcrumb-base {
     color: var(--text-dim);
+    flex-shrink: 0;
+  }
+
+  .phase-badge {
+    font-size: 0.65rem;
+    font-weight: 600;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+    border-radius: 4px;
+    padding: 0.05rem 0.35rem;
+    text-transform: capitalize;
     flex-shrink: 0;
   }
 
@@ -1551,6 +1687,25 @@
 
   .chat-overlay.panel-focused {
     z-index: 11;
+  }
+
+  /* Embedded mode: Chat tab takes over the content area, no floating.
+     .tab-content is position:relative, so absolute fills it precisely. */
+  .chat-overlay.chat-embedded {
+    position: absolute;
+    inset: 0;
+    width: auto !important;
+    height: auto !important;
+    max-height: none;
+    min-height: 0;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    transform: none !important;
+    background: var(--bg-base);
+  }
+  .chat-overlay.chat-embedded .chat-overlay-header {
+    cursor: default;
   }
 
   .chat-overlay-header {

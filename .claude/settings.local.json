@@ -6,7 +6,12 @@
       "Bash(bun add:*)",
       "Bash(bun install:*)",
       "Bash(claude -p --output-format json)",
-      "Bash(claude --version)"
+      "Bash(claude --version)",
+      "Bash(awk '/class=\"tab-content\"/{found=1; depth=1; print NR\": \"$0; next} found{print NR\": \"$0; n=gsub\\(/<div/,\"&\"\\); m=gsub\\(/<\\\\/div>/,\"&\"\\); depth+=n-m; if\\(depth==0\\){exit}}' /Users/alva-arhen/Code/work/alva/korlap/src/lib/components/workspace/WorkspacePanel.svelte)"
     ]
-  }
+  },
+  "enableAllProjectMcpServers": true,
+  "enabledMcpjsonServers": [
+    "code-review-graph"
+  ]
 }

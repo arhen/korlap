@@ -39,8 +39,14 @@
     if (menuOpenId) menuOpenId = null;
   }
 
+  // Hide workspaces still in session 1 (todo phase / no JJ workspace bound).
+  // The chat there is the throwaway setup session — surfacing it would let the
+  // user send messages that get discarded when session 2 spawns.
   let activeWorkspaces = $derived(
-    [...workspaces].filter((ws) => ws.id !== stagingWsId).sort((a, b) => a.created_at - b.created_at),
+    [...workspaces]
+      .filter((ws) => ws.id !== stagingWsId)
+      .filter((ws) => ws.phase !== "todo" && !!ws.jj_workspace_path)
+      .sort((a, b) => a.created_at - b.created_at),
   );
 
   type GroupKey = "active" | "review" | "done";
@@ -52,9 +58,11 @@
 
     for (const ws of activeWorkspaces) {
       const pr = prStatusMap.get(ws.id);
-      if (pr?.state === "merged") {
+      // Workflow phase wins: a workspace marked `completion` is Done even if
+      // there is no merged PR (e.g., the task didn't require one).
+      if (ws.phase === "completion" || pr?.state === "merged") {
         done.push(ws);
-      } else if (pr?.state === "open") {
+      } else if (ws.phase === "pr_review" || pr?.state === "open") {
         review.push(ws);
       } else {
         active.push(ws);

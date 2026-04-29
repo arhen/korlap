@@ -29,7 +29,7 @@ Tauri v2 + Svelte 5 + Bun desktop app for orchestrating parallel Claude Code age
 - Token input counts must sum all three sources (`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens`) — never just `input_tokens` alone
 
 **Data**
-- All app data under `~/Library/Application Support/net.ghora.korlap/` — zero files in managed repos
+- All app data under `~/Library/Application Support/net.arhen.loki/` — zero files in managed repos
 - Worktrees: `<data_dir>/workspaces/<workspace-id>/`
 - Messages: `<data_dir>/messages/<workspace-id>.json`
 - Metadata: `<data_dir>/workspaces.json`, `<data_dir>/sessions.json`, `<data_dir>/repos.json`

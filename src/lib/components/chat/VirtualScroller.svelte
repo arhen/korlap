@@ -42,6 +42,32 @@
   // Trigger re-render when measurements change
   let measureVersion = $state(0);
 
+  /**
+   * Force-remeasure all currently observed items. Call after a synchronous
+   * DOM mutation that changes item heights (e.g., expanding a tool group)
+   * so the layout offsets shift before paint, preventing visual overlap
+   * with later items that ResizeObserver might otherwise catch a frame late.
+   *
+   * We always bump measureVersion (even when heights look unchanged) so any
+   * stale derived layout from a previous Svelte microtask gets re-evaluated.
+   * Three RAF passes cover the common case where layout settles over a couple
+   * frames (font load, image decode, nested transitions).
+   */
+  export function remeasure() {
+    const measureOnce = () => {
+      for (const [idx, el] of observedElements) {
+        const h = (el as HTMLElement).getBoundingClientRect().height;
+        if (h > 0) measuredHeights.set(idx, h);
+      }
+      measureVersion++;
+    };
+    measureOnce();
+    requestAnimationFrame(() => {
+      measureOnce();
+      requestAnimationFrame(measureOnce);
+    });
+  }
+
   function getHeight(index: number): number {
     return measuredHeights.get(index) ?? estimatedHeight;
   }

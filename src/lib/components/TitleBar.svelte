@@ -300,7 +300,7 @@
         <div class="dropdown-divider"></div>
         <button class="dropdown-item add-item" class:highlighted={highlightedRepoIndex === repos.length} onclick={() => { onGoHome(); dropdownRef?.close(); }}>
           <Plus size={12} />
-          <span>Add repository</span>
+          <span>Add workspace folder</span>
         </button>
       </Dropdown>
       <button class="settings-btn" onclick={onSettings} use:tooltip={{ text: "Settings", shortcut: "⌘," }}>

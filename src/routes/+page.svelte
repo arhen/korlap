@@ -1,12 +1,15 @@
 <script lang="ts">
   import { open, confirm } from "@tauri-apps/plugin-dialog";
   import { listen } from "@tauri-apps/api/event";
-  import { SvelteMap } from "svelte/reactivity";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import {
     addRepo,
     removeRepo,
     listRepos,
-    createWorkspace,
+    bindWorkspace,
+    discoverWorkspaces,
+    advancePhase,
+    updateJjWorkspacePath,
     createWorkspaceFromPr,
     createComboWorkspace,
     removeWorkspace,
@@ -41,18 +44,29 @@
     createStagingWorkspace,
     removeStagingWorkspace,
     getSystemResources,
+    checkRequiredTools,
+    type RequiredToolsCheck,
+    validateFrndosRoot,
     prioritizeTodos,
     determineDependencies,
     interpretAutopilotCommand,
     type RepoDetail,
     type RepoSettings,
     type WorkspaceInfo,
+    type WorkflowPhase,
+    type TaskType,
     type AgentEvent,
     type PrStatus,
     type GhCliStatus,
     type GhRepoEntry,
     type AutopilotAction,
     suggestReplies,
+    getPrReviewActivity,
+    getWorkflowState,
+    clearSession,
+    killSetupAgent,
+    detectPhaseCompletion,
+    classifyAgentBlocker,
     regenerateHot,
     getContextMeta,
     checkInvariants,
@@ -61,9 +75,9 @@
     lspGetStatus,
     type ContextBuildStatus,
     type ProviderInfo,
-    type AgentProvider,
     getWorkspaceProviderInfo,
     switchWorkspaceProvider,
+    openFile,
   } from "$lib/ipc";
   import {
     addUserMessage,
@@ -111,7 +125,7 @@
   let workspaces = $state<WorkspaceInfo[]>([]);
   let activeRepo = $state<RepoDetail | null>(null);
   let selectedWsId = $state<string | null>(null);
-  let activeTab = $state<PanelTab>("diff");
+  let activeTab = $state<PanelTab>("chat");
   let chatExpanded = $state(true);
   let terminalPaneVisible = $state(false);
 
@@ -153,14 +167,67 @@
   let maxConcurrentAgents = $state(3);
   const MAX_AUTO_REVIEW_CYCLES = 5;
   const autoReviewCount = new SvelteMap<string, number>();
-  /** Workspaces where autopilot already triggered PR creation — skip further reviews until PR appears in prStatusMap. */
-  const autopilotPrPending = new Set<string>();
+  /** Workspaces where autopilot already triggered phase advance — skip further advances until phase changes. */
+  const autopilotPhaseAdvancing = new Set<string>();
   const autopilotErrorWs = new Set<string>();
+  /** Workspaces that produced an approval prompt (plan mode) — shown as "Need Approval" in kanban. */
+  const needsApprovalByWorkspace = new SvelteSet<string>();
+  /** Workspaces flagged as needing human input (unanswerable question, PR ready-to-merge, etc). Value = reason. */
+  const needsHumanByWorkspace = new SvelteMap<string, string>();
+  /** Hash of last assistant text classified — re-classify when text changes (clears needs_human). */
+  const lastClassifiedText = new SvelteMap<string, string>();
+  /** ISO timestamp of last sync of PR review activity per workspace. */
+  const lastPrSyncAt = new SvelteMap<string, string>();
+  /** ms timestamp of last PR poll; gates 30s poll cadence. */
+  const lastPrPolledAt = new SvelteMap<string, number>();
+  /** Workspace IDs currently being acted on by autopilot (one action at a time per ws). */
+  const autopilotInflight = new Set<string>();
+  /** Workspace IDs autopilot has emitted a "picked up" announcement for since last toggle. */
+  const autopilotAnnounced = new SvelteSet<string>();
+  /** Count of failing-checks fix-prompts sent per workspace. Reset when checks pass or PR closes. */
+  const prFixAttempts = new SvelteMap<string, number>();
+  /** Max fix-prompt attempts before flagging needs_human (avoids quota-blocked / external-failure loops). */
+  const PR_FIX_MAX_ATTEMPTS = 2;
+  /** Workspaces blocked on a service-owner PR merge (PR open + checks not failing). */
+  const needsMergeByWorkspace = $derived.by(() => {
+    const out = new Set<string>();
+    if (!autopilotEnabled) return out;
+    for (const ws of workspaces) {
+      if (ws.phase !== "pr_submission" && ws.phase !== "pr_review") continue;
+      const pr = prStatusMap.get(ws.id);
+      if (!pr || pr.state !== "open") continue;
+      if (pr.checks === "failing") continue;
+      out.add(ws.id);
+    }
+    return out;
+  });
+  /** Background ticker handle while autopilot is on. */
+  let autopilotTickHandle: ReturnType<typeof setInterval> | null = null;
+  const PR_POLL_INTERVAL_MS = 30_000;
+  const AUTOPILOT_TICK_MS = 10_000;
 
   interface AutopilotEvent {
     id: string;
     time: number;
-    type: "spawn" | "auto_answer" | "review_start" | "review_done" | "pr_created" | "conflict_resolve" | "prioritized" | "staging_rebuild" | "user_command" | "orchestrator_response" | "error";
+    type:
+      | "spawn"
+      | "auto_answer"
+      | "review_start"
+      | "review_done"
+      | "pr_created"
+      | "conflict_resolve"
+      | "prioritized"
+      | "staging_rebuild"
+      | "user_command"
+      | "orchestrator_response"
+      | "error"
+      | "needs_human"
+      | "pr_polling"
+      | "pr_feedback"
+      | "pr_merged"
+      | "phase_advance"
+      | "continue"
+      | "done";
     message: string;
     wsId?: string;
     wsName?: string;
@@ -168,7 +235,14 @@
   let autopilotEvents = $state<AutopilotEvent[]>([]);
 
   function addAutopilotEvent(type: AutopilotEvent["type"], message: string, wsId?: string, wsName?: string) {
-    autopilotEvents.push({ id: crypto.randomUUID(), time: Date.now(), type, message, wsId, wsName });
+    // Prefer task title for the event panel label; fall back to workspace name,
+    // then any caller-provided wsName, then nothing (renderer handles missing).
+    let label = wsName;
+    if (wsId) {
+      const ws = workspaces.find(w => w.id === wsId);
+      if (ws) label = ws.task_title ?? ws.name ?? wsName;
+    }
+    autopilotEvents.push({ id: crypto.randomUUID(), time: Date.now(), type, message, wsId, wsName: label });
     if (autopilotEvents.length > 200) autopilotEvents.splice(0, autopilotEvents.length - 200);
   }
 
@@ -197,6 +271,9 @@
     rebuildingStaging: boolean;
     stagingMergedBranches: string[];
     stagingConflictingBranches: string[];
+    needsHuman: Array<[string, string]>;
+    lastClassifiedText: Array<[string, string]>;
+    lastPrSyncAt: Array<[string, string]>;
   }
   const autopilotByRepo = new Map<string, SavedAutopilotState>();
 
@@ -212,6 +289,9 @@
       rebuildingStaging,
       stagingMergedBranches: [...stagingMergedBranches],
       stagingConflictingBranches: [...stagingConflictingBranches],
+      needsHuman: [...needsHumanByWorkspace.entries()],
+      lastClassifiedText: [...lastClassifiedText.entries()],
+      lastPrSyncAt: [...lastPrSyncAt.entries()],
     });
   }
 
@@ -228,6 +308,12 @@
       rebuildingStaging = saved.rebuildingStaging;
       stagingMergedBranches = saved.stagingMergedBranches;
       stagingConflictingBranches = saved.stagingConflictingBranches;
+      needsHumanByWorkspace.clear();
+      for (const [k, v] of saved.needsHuman) needsHumanByWorkspace.set(k, v);
+      lastClassifiedText.clear();
+      for (const [k, v] of saved.lastClassifiedText) lastClassifiedText.set(k, v);
+      lastPrSyncAt.clear();
+      for (const [k, v] of saved.lastPrSyncAt) lastPrSyncAt.set(k, v);
     } else {
       autopilotEnabled = false;
       autopilotEvaluating = false;
@@ -239,6 +325,10 @@
       rebuildingStaging = false;
       stagingMergedBranches = [];
       stagingConflictingBranches = [];
+      needsHumanByWorkspace.clear();
+      lastClassifiedText.clear();
+      lastPrSyncAt.clear();
+      lastPrPolledAt.clear();
     }
   }
 
@@ -280,14 +370,28 @@
     }),
   );
 
+  let toolsCheck = $state<RequiredToolsCheck | null>(null);
+  const statusGhOk = $derived(!!(ghStatus?.installed && ghStatus?.authenticated));
+  const statusGitOk = $derived(toolsCheck?.tools.find(t => t.name === "git")?.installed ?? false);
+  const statusGhCliOk = $derived(toolsCheck?.tools.find(t => t.name === "gh")?.installed ?? false);
+  const statusLarkOk = $derived(toolsCheck?.tools.find(t => t.name === "lark-cli")?.installed ?? false);
+  const statusClaudeOk = $derived(toolsCheck?.tools.find(t => t.name === "claude")?.installed ?? false);
+
+  async function refreshToolsCheck() {
+    try {
+      toolsCheck = await checkRequiredTools();
+    } catch (e) {
+      console.warn("checkRequiredTools failed:", e);
+    }
+  }
+
   async function checkGhStatus() {
     ghCheckLoading = true;
     try {
       ghStatus = await checkGhCli();
-      // Auto-select: prefer the active profile, fall back to first
+      // Single-account mode: always use the first profile.
       if (ghStatus.profiles.length > 0) {
-        const active = ghStatus.profiles.find((p) => p.active);
-        selectedProfile = active ? active.login : ghStatus.profiles[0].login;
+        selectedProfile = ghStatus.profiles[0].login;
       }
       // Auto-detect profiles for existing repos that don't have one
       if (ghStatus.authenticated) {
@@ -430,29 +534,30 @@
     try {
       const selected = await open({
         directory: true,
-        title: "Open a git repository",
+        title: "Open a frndos root folder",
       });
       if (!selected) return;
 
-      // Check access against the selected profile only
-      if (selectedProfile) {
-        const matched = await checkRepoGhAccess(selected, [selectedProfile]);
-        if (!matched) {
-          addToast(`"${selectedProfile}" does not have access to this repository.`);
-          return;
-        }
-        const repo = await addRepo(selected);
-        await setRepoProfile(repo.id, selectedProfile);
-        repo.gh_profile = selectedProfile;
-        if (!repos.find((r) => r.id === repo.id)) {
-          repos = [...repos, repo];
-        }
-        await selectRepo(repo);
+      // Restrict to frndos meta-repos (.agentic-workflows marker or service dirs).
+      const validation = await validateFrndosRoot(selected);
+      if (!validation.valid) {
+        addToast(validation.reason || "Folder is not a frndos root");
+        return;
+      }
+      // Reject duplicates by canonical path
+      if (repos.some((r) => r.path === selected)) {
+        addToast("This folder is already added");
         return;
       }
 
-      // No profile selected — add without profile binding
+      // Add the folder — backend will accept it if it's a git repo OR has .workflow-state.json
       const repo = await addRepo(selected);
+
+      // Bind GitHub profile only for actual git repos (not workflow master folders)
+      if (selectedProfile && !repo.is_workflow_workspace) {
+        try { await setRepoProfile(repo.id, selectedProfile); } catch {}
+        repo.gh_profile = selectedProfile;
+      }
       if (!repos.find((r) => r.id === repo.id)) {
         repos = [...repos, repo];
       }
@@ -532,10 +637,11 @@
     planMode?: boolean;
     thinkingMode?: boolean;
     model?: string;
-    provider?: AgentProvider;
     ready?: boolean;
     depends_on?: string[];
     created_at: number;
+    taskType?: TaskType;
+    prdUrl?: string;
   }
   let todos = $state<TodoItem[]>([]);
 
@@ -593,6 +699,7 @@
     let unlistenStatus: (() => void) | undefined;
     let unlistenWsUpdate: (() => void) | undefined;
     let unlistenTodos: (() => void) | undefined;
+    let unlistenPhase: (() => void) | undefined;
 
     (async () => {
       listModels(undefined).catch(() => {}); // pre-populate model cache
@@ -601,8 +708,9 @@
         if (r.length > 0) selectRepo(r[0]);
       }).catch((e) => { addToast(String(e)); });
 
-      // Check GitHub CLI status for onboarding
+      // Check GitHub CLI + required tools for onboarding
       checkGhStatus();
+      refreshToolsCheck();
 
       unlistenStatus = await onAgentStatus((event) => {
         const isReviewing = reviewByWorkspace.has(event.workspace_id);
@@ -634,6 +742,20 @@
           loadTodos(repo_id).then((raw) => {
             todos = (raw as TodoItem[]) ?? [];
           }).catch(() => {});
+        }
+      });
+
+      // Workflow phase + status changes from .workflow-state.json watcher
+      unlistenPhase = await listen<{ workspace_id: string; phase: string; phase_status?: string | null }>("workflow-phase-changed", (e) => {
+        const idx = workspaces.findIndex((w) => w.id === e.payload.workspace_id);
+        if (idx >= 0) {
+          // Replace the workspace object so Svelte detects the change reactively
+          // (phase + phase_status mutated together).
+          workspaces[idx] = {
+            ...workspaces[idx],
+            phase: e.payload.phase as WorkflowPhase,
+            phase_status: e.payload.phase_status ?? null,
+          };
         }
       });
 
@@ -782,6 +904,7 @@
           e.preventDefault();
           autopilotEnabled = !autopilotEnabled;
           if (autopilotEnabled) onAutopilotActivated();
+          else onAutopilotDeactivated();
           break;
         case "r":
           if (e.shiftKey && !inInput) {
@@ -850,6 +973,7 @@
       unlistenStatus?.();
       unlistenWsUpdate?.();
       unlistenTodos?.();
+      unlistenPhase?.();
       clearInterval(prPollInterval);
       clearInterval(basePollInterval);
       window.removeEventListener("keydown", handleKeydown);
@@ -892,6 +1016,26 @@
         }).catch(() => {});
       });
     }).catch((e) => { addToast(String(e)); });
+
+    // Discover workflow workspaces if this is a workflow repo
+    if (repo.is_workflow_workspace) {
+      discoverWorkspaces(repo.id).then((workflowWs) => {
+        // Merge discovered workflow workspaces with existing ones
+        for (const ws of workflowWs) {
+          const existing = workspaces.find((w) => w.feature_slug === ws.feature_slug);
+          if (!existing) {
+            workspaces.push(ws);
+            loadPersistedMessages(ws.id);
+          } else {
+            // Update phase from workflow state
+            existing.phase = ws.phase;
+            existing.task_type = ws.task_type;
+            existing.prd_url = ws.prd_url;
+            existing.skip_wireframe = ws.skip_wireframe;
+          }
+        }
+      }).catch(() => {});
+    }
 
     getRepoSettings(repo.id).then((s) => { repoSettings = s; }).catch(() => {});
 
@@ -952,6 +1096,10 @@
       gh_profile: null,
       status: "waiting",
       created_at: Date.now() / 1000,
+      phase: "prd_creation",
+      task_type: "feature",
+      skip_wireframe: false,
+      feature_slug: "",
     };
     creatingWsId = tempId;
     workspaces.push(placeholder);
@@ -959,7 +1107,13 @@
     chatExpanded = true;
     // Handler returns here. Browser paints the placeholder.
 
-    createWorkspace(repoId).then((ws) => {
+    bindWorkspace({
+      repoId,
+      featureSlug: `workspace-${Date.now()}`,
+      taskTitle: "New workspace",
+      taskType: "feature",
+      skipWireframe: false,
+    }).then((ws) => {
       const idx = workspaces.findIndex((w) => w.id === tempId);
       if (idx >= 0) workspaces[idx] = ws;
       selectedWsId = ws.id;
@@ -988,6 +1142,10 @@
       status: "waiting",
       created_at: Date.now() / 1000,
       task_description: data.description || null,
+      phase: "implementation",
+      task_type: "feature",
+      skip_wireframe: false,
+      feature_slug: data.branchName,
     };
     creatingWsId = tempId;
     workspaces.push(placeholder);
@@ -995,7 +1153,14 @@
     appMode = "work";
     chatExpanded = true;
 
-    createWorkspace(repoId, undefined, data.description || undefined, undefined, data.branchName)
+    bindWorkspace({
+      repoId,
+      featureSlug: data.branchName,
+      taskTitle: data.branchName,
+      taskDescription: data.description || undefined,
+      taskType: "feature",
+      skipWireframe: false,
+    })
       .then((ws) => {
         const idx = workspaces.findIndex((w) => w.id === tempId);
         if (idx >= 0) workspaces[idx] = ws;
@@ -1026,6 +1191,10 @@
       status: "waiting",
       created_at: Date.now() / 1000,
       task_title: `Review PR #${prNumber}`,
+      phase: "implementation",
+      task_type: "feature",
+      skip_wireframe: false,
+      feature_slug: `pr-${prNumber}`,
     };
     creatingWsId = tempId;
     workspaces.push(placeholder);
@@ -1065,6 +1234,10 @@
       status: "waiting",
       created_at: Date.now() / 1000,
       task_title: `Combo: ${label}`,
+      phase: "implementation",
+      task_type: "feature",
+      skip_wireframe: false,
+      feature_slug: `combo-${prNumbers.join("-")}`,
     };
     creatingWsId = tempId;
     workspaces.push(placeholder);
@@ -1101,7 +1274,7 @@
     return Promise.all(newImages.map((img) => saveImage(namespace, img.base64, img.extension)));
   }
 
-  async function handleNewTodo(data: { title: string; description: string; newImages: PastedImage[]; existingPaths: string[]; mentions?: Mention[]; planMode?: boolean; thinkingMode?: boolean; model?: string; provider?: AgentProvider }): Promise<string | null> {
+  async function handleNewTodo(data: { title: string; description: string; newImages: PastedImage[]; existingPaths: string[]; mentions?: Mention[]; planMode?: boolean; thinkingMode?: boolean; model?: string; taskType?: string; skipWireframe?: boolean; prdUrl?: string }): Promise<string | null> {
     if (!activeRepo) return null;
     if (!data.title.trim() && data.newImages.length === 0 && data.existingPaths.length === 0) return null;
     try {
@@ -1119,8 +1292,9 @@
         planMode: data.planMode || undefined,
         thinkingMode: data.thinkingMode || undefined,
         model: data.model || undefined,
-        provider: data.provider || undefined,
         created_at: Date.now() / 1000,
+        taskType: (data.taskType as TaskType | undefined) ?? "feature",
+        prdUrl: data.prdUrl || undefined,
       });
       persistTodos();
       if (autopilotEnabled) { await updateDependencies(); reprioritizeTodos(); }
@@ -1131,12 +1305,232 @@
     }
   }
 
-  async function handleNewTodoAndStart(data: { title: string; description: string; newImages: PastedImage[]; existingPaths: string[]; mentions?: Mention[]; planMode?: boolean; thinkingMode?: boolean; model?: string; provider?: AgentProvider }) {
+  // ── Agent spawning ─────────────────────────────────────
+
+  /** Detect if an assistant message indicates the agent is waiting for user approval (plan mode). */
+  function isApprovalPrompt(text: string): boolean {
+    const t = text.toLowerCase();
+    return (
+      t.includes("approve") ||
+      t.includes("plan mode") ||
+      t.includes("exitplanmode") ||
+      t.includes("plan prompt") ||
+      t.includes("click approve") ||
+      t.includes("waiting for approval") ||
+      t.includes("user must approve") ||
+      t.includes("awaiting direction") ||
+      t.includes("refine plan") ||
+      t.includes("plan ready") ||
+      t.includes("ready for review")
+    );
+  }
+
+  /** Spawn agent for a workspace with phase-appropriate instructions. */
+  async function spawnAgentForWorkspace(wsId: string, prompt: string, planMode: boolean, thinkingMode: boolean, model: string) {
+    // Clear approval flag when spawning a new agent turn
+    needsApprovalByWorkspace.delete(wsId);
+    await sendMessage(wsId, prompt, (event: AgentEvent) => {
+      if (event.type === "assistant_message") {
+        const toolUses = event.tool_uses.map((t) => ({
+          name: t.name,
+          input: t.input_preview ?? "",
+          filePath: t.file_path,
+          oldString: t.old_string,
+          newString: t.new_string,
+        }));
+        addAssistantMessage(
+          wsId,
+          crypto.randomUUID(),
+          event.text.trim(),
+          toolUses,
+          event.thinking,
+        );
+        // Detect plan-mode approval prompts:
+        // 1. Authoritative signal — agent emitted ExitPlanMode tool_use (carries the plan)
+        // 2. Fallback heuristic — text mentions approval (older/legacy paths)
+        const exitedPlanMode = event.tool_uses.some((t) => t.name === "ExitPlanMode");
+        if (exitedPlanMode || isApprovalPrompt(event.text)) {
+          needsApprovalByWorkspace.add(wsId);
+          const reason = exitedPlanMode ? "ExitPlanMode emitted" : event.text.slice(0, 120);
+          addAutopilotEvent("auto_answer", `Workspace needs approval: ${reason}`, wsId);
+          // Autopilot owns approval — fire eval immediately so user never sees
+          // a stale "Needs You" hint while autopilot is mid-cycle.
+          if (autopilotEnabled) evaluateAutopilot();
+        }
+
+        // AskUserQuestion handling:
+        // - Autopilot on  → don't flag; the next tick will auto-answer via classifier.
+        //                   `needsHuman` only gets set later if confidence is low.
+        // - Autopilot off → flag now so user sees "Needs You" badge + banner with Auto Answer.
+        const askedQuestion = event.tool_uses.some((t) => t.name === "AskUserQuestion");
+        if (askedQuestion) {
+          if (autopilotEnabled) {
+            evaluateAutopilot();
+          } else {
+            needsHumanByWorkspace.set(wsId, "Question awaiting answer — pick an option above or auto-answer");
+          }
+        }
+        if (event.tool_uses.length > 0) {
+          diffRefreshTrigger++;
+          const last = event.tool_uses[event.tool_uses.length - 1];
+          agentTaskByWorkspace.set(wsId, formatToolTask(last.name, last.input_preview));
+        } else if (event.text.trim()) {
+          agentTaskByWorkspace.set(wsId, "Thinking...");
+        }
+      } else if (event.type === "usage") {
+        if (event.cumulative) {
+          finalizeTurnTokens(wsId, event.input_tokens, event.output_tokens);
+        } else {
+          addTurnTokens(wsId, event.input_tokens, event.output_tokens);
+        }
+      } else if (event.type === "jj_workspace_path") {
+        void handleJjWorkspacePathEvent(wsId, event.path);
+      } else if (event.type === "done") {
+        setSending(wsId, false);
+        agentTaskByWorkspace.delete(wsId);
+        diffRefreshTrigger++;
+        // Phase advancement is handled by the AI agent via .workflow-state.json.
+        // The file watcher syncs changes to the kanban automatically.
+        if (activeRepo) {
+          listWorkspaces(activeRepo.id)
+            .then((fresh) => {
+              const freshIds = new Set(fresh.map((w) => w.id));
+              for (const fw of fresh) {
+                const idx = workspaces.findIndex((w) => w.id === fw.id);
+                if (idx >= 0) {
+                  workspaces[idx] = fw;
+                } else {
+                  workspaces.push(fw);
+                }
+              }
+              for (let i = workspaces.length - 1; i >= 0; i--) {
+                if (!freshIds.has(workspaces[i].id) && workspaces[i].id !== creatingWsId) {
+                  workspaces.splice(i, 1);
+                }
+              }
+            })
+            .catch(() => {});
+        }
+      } else if (event.type === "error") {
+        addToast(event.message);
+        setSending(wsId, false);
+        agentTaskByWorkspace.delete(wsId);
+      }
+    }, planMode, thinkingMode, model);
+  }
+
+  /** Build phase-appropriate prompt for a workspace. */
+  function buildPhasePrompt(ws: WorkspaceInfo): string {
+    const title = ws.task_title ?? ws.name;
+    const desc = ws.task_description ?? "";
+    const prdUrl = ws.prd_url ?? "";
+    const slug = ws.feature_slug;
+
+    switch (ws.phase) {
+      case "todo":
+        return `Create a new JJ workspace for this feature: "${title}".
+
+Feature slug: ${slug}
+Task type: ${ws.task_type}
+${desc ? `Description: ${desc}` : ""}
+${prdUrl ? `PRD URL: ${prdUrl}` : ""}
+
+Use the JJ workflow skill to:
+1. Create an isolated JJ workspace for this feature
+2. Set up the workspace with the frndOS workflow instructions
+3. Output the workspace path using: WORKSPACE_PATH: /path/to/jj-workspace
+
+After creating the workspace, advance to the appropriate phase based on the task type.`;
+      case "brainstorming":
+        return `You are in the Brainstorming phase for feature "${title}" (slug: ${slug}).
+
+${desc ? `Description: ${desc}` : ""}
+
+Brainstorm and refine the feature requirements. Ask clarifying questions if needed.
+Focus on understanding the feature goals, constraints, and success criteria.
+When ready, advance to PRD Creation by updating .workflow-state.json.`;
+      case "prd_creation":
+        return `You are in the PRD Creation phase for feature "${title}" (slug: ${slug}).
+
+${desc ? `Description: ${desc}` : ""}
+${prdUrl ? `PRD URL: ${prdUrl}` : ""}
+
+Draft a Product Requirements Document (PRD).
+You can ask the user clarifying questions via AskUserQuestion.
+Focus on understanding the feature, its goals, constraints, and success metrics.
+Output a structured PRD with: overview, goals, user stories, technical requirements, and acceptance criteria.
+When the PRD is complete, advance to PRD Splitting by updating .workflow-state.json.`;
+      case "prd_splitting":
+        return `You are in the PRD Splitting phase for feature "${title}" (slug: ${slug}).
+
+Split the main PRD into per-service PRDs (api, web, ai-service, data-service).
+Each service PRD should contain only the requirements relevant to that service.
+When splitting is complete, advance to Implementation by updating .workflow-state.json.`;
+      case "implementation":
+        return `You are in the Implementation phase for feature "${title}" (slug: ${slug}).
+
+Implement the feature according to the service PRDs.
+Write code, tests, and ensure everything works.
+Follow the project's coding conventions and architecture patterns.
+When implementation is complete, create a PR and advance to PR Submission by updating .workflow-state.json.`;
+      case "pr_submission":
+        return `You are in the PR Submission phase for feature "${title}" (slug: ${slug}).
+
+The implementation is complete and a PR has been created.
+Submit the PR for review. Ensure the PR description links to the PRD and track file.
+Once submitted, advance to PR Review by updating .workflow-state.json.`;
+      case "pr_review":
+        return `You are in the PR Review phase for feature "${title}" (slug: ${slug}).
+
+Monitor the PR for review feedback. Address any comments or requested changes.
+Once the PR is approved and merged, advance to Completion by updating .workflow-state.json.`;
+      case "completion":
+        return `You are in the Completion phase for feature "${title}" (slug: ${slug}).
+
+Finalize everything. Ensure all acceptance criteria are met.
+Verify tests pass and the feature is ready.
+Mark the feature as complete by updating .workflow-state.json.`;
+      default:
+        return `Continue working on feature "${title}" (slug: ${slug}).`;
+    }
+  }
+
+  async function handleNewTodoAndStart(data: { title: string; description: string; newImages: PastedImage[]; existingPaths: string[]; mentions?: Mention[]; planMode?: boolean; thinkingMode?: boolean; model?: string; taskType?: string; skipWireframe?: boolean; prdUrl?: string }) {
+    // If workflow mode (taskType present), create workspace directly via bind_workspace
+    if (data.taskType && activeRepo) {
+      const featureSlug = data.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || `task-${Date.now()}`;
+      try {
+        const ws = await bindWorkspace({
+          repoId: activeRepo.id,
+          featureSlug,
+          taskTitle: data.title.trim(),
+          taskDescription: data.description.trim() || undefined,
+          taskType: data.taskType as "feature" | "bug" | "improvement",
+          prdUrl: data.prdUrl || undefined,
+          skipWireframe: data.skipWireframe ?? false,
+        });
+        workspaces.push(ws);
+        if (data.planMode) planModeByWorkspace.set(ws.id, true);
+        if (data.thinkingMode) thinkingModeByWorkspace.set(ws.id, true);
+        if (data.model) modelByWorkspace.set(ws.id, data.model);
+
+        // Spawn agent with phase-appropriate prompt
+        const prompt = buildPhasePrompt(ws);
+        await spawnAgentForWorkspace(ws.id, prompt, data.planMode ?? false, data.thinkingMode ?? false, data.model ?? "");
+
+        return;
+      } catch (e) {
+        addToast(String(e));
+        return;
+      }
+    }
+
+    // Legacy: create todo then spawn
     const todoId = await handleNewTodo(data);
     if (todoId) await handleSpawnFromTodo(todoId);
   }
 
-  async function handleEditTodo(todoId: string, data: { title: string; description: string; newImages: PastedImage[]; existingPaths: string[]; mentions?: Mention[]; planMode?: boolean; thinkingMode?: boolean; model?: string; provider?: AgentProvider }) {
+  async function handleEditTodo(todoId: string, data: { title: string; description: string; newImages: PastedImage[]; existingPaths: string[]; mentions?: Mention[]; planMode?: boolean; thinkingMode?: boolean; model?: string; taskType?: string; skipWireframe?: boolean; prdUrl?: string }) {
     const todo = todos.find((t) => t.id === todoId);
     if (!todo) return;
     try {
@@ -1150,6 +1544,8 @@
       todo.planMode = data.planMode || undefined;
       todo.thinkingMode = data.thinkingMode || undefined;
       todo.model = data.model || undefined;
+      todo.taskType = (data.taskType as TaskType | undefined) ?? todo.taskType ?? "feature";
+      todo.prdUrl = data.prdUrl || undefined;
       persistTodos();
       if (autopilotEnabled) updateDependencies();
     } catch (e) {
@@ -1213,16 +1609,15 @@
     }
   }
 
-  // ── Dependency tracking ─────────────────────────────────
+  // ── Dependency tracking (frndOS workflow) ─────────────────
   function isDependencyResolved(depId: string): boolean {
     // Still in todo list → not even started
     if (todos.some(t => t.id === depId)) return false;
     // Find workspace spawned from this todo
     const ws = workspaces.find(w => w.source_todo_id === depId);
     if (!ws) return true; // todo deleted without spawning → treat as resolved
-    // Resolved only when PR is merged
-    const pr = prStatusMap.get(ws.id);
-    return pr?.state === "merged";
+    // Resolved when workspace reaches completion phase
+    return ws.phase === "completion";
   }
 
   function isTodoBlocked(todo: TodoItem): boolean {
@@ -1246,156 +1641,546 @@
     }
   }
 
-  /** Get the last assistant text from a workspace's messages. */
-  function getLastAssistantText(wsId: string): string {
+  /**
+   * Detect plan-approval intent from the last assistant turn(s) since the most recent
+   * user message. Looks for either:
+   *  - ExitPlanMode tool chunk (authoritative — Claude's built-in plan mode)
+   *  - Approval-phrasing text (custom plan workflows that ask in prose)
+   * Walks back from the end until a user message is hit.
+   */
+  /**
+   * Walk messages back to last user message, return content of newest ExitPlanMode
+   * tool chunk if present. Used to inline the plan into the approve prompt so a
+   * fresh claude session has the plan content.
+   */
+  function lastExitPlanModeContent(wsId: string): string | null {
     const msgs = getMessages(wsId);
     for (let i = msgs.length - 1; i >= 0; i--) {
       const msg = msgs[i];
-      if (msg.role === "user") break;
-      if (msg.role === "assistant") {
-        for (let j = msg.chunks.length - 1; j >= 0; j--) {
-          if (msg.chunks[j].type === "text") {
-            const content = (msg.chunks[j] as { type: "text"; content: string }).content.trim();
-            if (content) return content;
+      if (msg.role === "user") return null;
+      if (msg.role !== "assistant") continue;
+      for (let j = msg.chunks.length - 1; j >= 0; j--) {
+        const chunk = msg.chunks[j];
+        if (chunk.type === "tool" && chunk.name === "ExitPlanMode" && chunk.input?.trim()) {
+          return chunk.input.trim();
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Compose the approve-plan prompt. Inlines plan content if available. */
+  function buildApprovePrompt(wsId: string): string {
+    const planContent = lastExitPlanModeContent(wsId);
+    if (planContent) {
+      return (
+        `Approved. Execute the plan below now. Do not ask for confirmation, do not re-plan.\n\n` +
+        `--- PLAN ---\n${planContent}\n--- END PLAN ---\n\n` +
+        `Update .workflow-state.json on completion.`
+      );
+    }
+    const lastText = getLastAssistantText(wsId);
+    if (lastText) {
+      const trimmed = lastText.length > 2500 ? lastText.slice(0, 2500) + "\n…[truncated]" : lastText;
+      return (
+        `Approved. Execute the plan you outlined in your prior message. Do not re-plan, do not ask for confirmation.\n\n` +
+        `Your prior message:\n${trimmed}\n\n` +
+        `Update .workflow-state.json on completion.`
+      );
+    }
+    return `Approved. Execute the plan above. Do not ask for confirmation — just do it.`;
+  }
+
+  function lastAssistantPlanSignal(wsId: string): boolean {
+    const msgs = getMessages(wsId);
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const msg = msgs[i];
+      if (msg.role === "user") return false;
+      if (msg.role !== "assistant") continue;
+      for (const chunk of msg.chunks) {
+        if (chunk.type === "tool" && chunk.name === "ExitPlanMode") return true;
+        if (chunk.type === "text" && isApprovalPrompt(chunk.content)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Get the last assistant text from a workspace's messages. */
+  function getLastAssistantText(wsId: string, maxMessages: number = 1): string {
+    const msgs = getMessages(wsId);
+    const collected: string[] = [];
+    for (let i = msgs.length - 1; i >= 0 && collected.length < maxMessages; i--) {
+      const msg = msgs[i];
+      if (msg.role !== "assistant") continue;
+      for (let j = msg.chunks.length - 1; j >= 0; j--) {
+        if (msg.chunks[j].type === "text") {
+          const content = (msg.chunks[j] as { type: "text"; content: string }).content.trim();
+          if (content) {
+            collected.push(content);
+            break;
           }
         }
       }
     }
-    return "";
+    return collected.reverse().join("\n\n---\n\n");
+  }
+
+  /** Result of a phase gate review. */
+  function phaseGateResult(text: string): "pass" | "fail" | "needs_fix" {
+    const t = text.trim().toLowerCase();
+    if (t.includes("no issues found") || t.includes("phase complete") || t.includes("approved")) return "pass";
+    if (t.startsWith("**review failed:**") || t.includes("failed")) return "fail";
+    return "needs_fix";
+  }
+
+  /**
+   * Gate for advancing into the 'completion' phase.
+   * Rule: completion is allowed only when the task is on the develop branch
+   * directly, or when its PR has been merged. Anything else means the PR is
+   * still open / closed-without-merge and we must NOT mark completion.
+   */
+  function canAdvanceToCompletion(ws: WorkspaceInfo): boolean {
+    if (ws.branch === "develop") return true;
+    const pr = prStatusMap.get(ws.id);
+    return pr?.state === "merged";
+  }
+
+  /** Get the next phase for a workspace. */
+  function getNextPhase(ws: WorkspaceInfo): WorkflowPhase | null {
+    const phase = ws.phase as WorkflowPhase;
+    switch (phase) {
+      case "todo": return "brainstorming";
+      case "brainstorming": return "prd_creation";
+      case "prd_creation": return "prd_splitting";
+      case "prd_splitting": return "implementation";
+      case "implementation": return "pr_submission";
+      case "pr_submission": return "pr_review";
+      case "pr_review": return "completion";
+      case "completion": return null;
+    }
+  }
+
+  /** Phase-appropriate prompt for advancing to the next phase. */
+  function getPhaseAdvancePrompt(ws: WorkspaceInfo, nextPhase: WorkflowPhase): string {
+    const title = ws.task_title ?? ws.name;
+    switch (nextPhase) {
+      case "brainstorming":
+        return `Begin the Brainstorming phase for "${title}". Brainstorm and refine the feature requirements. Ask clarifying questions if needed.`;
+      case "prd_creation":
+        return `The brainstorming is complete. Now begin the PRD Creation phase for "${title}". Draft a Product Requirements Document.`;
+      case "prd_splitting":
+        return `The PRD is complete. Split the main PRD into per-service PRDs (api, web, ai-service, data-service) for "${title}".`;
+      case "implementation":
+        return `The service PRDs are ready. Implement the feature "${title}" according to the service PRDs. Write code, tests, and ensure everything works.`;
+      case "pr_submission":
+        return `Implementation is complete. Create and submit a PR for "${title}". Ensure the PR description links to the PRD and track file.`;
+      case "pr_review":
+        return `The PR has been submitted for "${title}". Monitor for review feedback and address any comments.`;
+      case "completion":
+        return `The PR is merged. Finalize "${title}". Ensure all acceptance criteria are met and mark the feature as done.`;
+      default:
+        return `Continue working on "${title}".`;
+    }
+  }
+
+  /** Hash for lastClassifiedText comparison (cheap; collisions OK — false retries only). */
+  function textHash(s: string): string {
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+    return `${s.length}:${h}`;
+  }
+
+  function clearNeedsHumanIfTextChanged(wsId: string, currentText: string) {
+    const prevHash = lastClassifiedText.get(wsId);
+    const currHash = textHash(currentText);
+    if (prevHash !== currHash) {
+      needsHumanByWorkspace.delete(wsId);
+    }
+  }
+
+  /**
+   * Compose a context-aware continue prompt for a workspace. Reads
+   * .workflow-state.json + last assistant text. If phase looks complete
+   * (either marked via JSON or Haiku-detected), produces an advance prompt;
+   * otherwise a resume-from-last-turn prompt. Used by both autopilot tick
+   * and the kanban Continue button so behavior is consistent.
+   */
+  async function buildContinuePrompt(ws: WorkspaceInfo): Promise<{ prompt: string; advancing: boolean; nextPhase: WorkflowPhase | null }> {
+    const lastText = getLastAssistantText(ws.id);
+    const trimmed = lastText.length > 1500 ? lastText.slice(0, 1500) + "\n…[truncated]" : lastText;
+
+    // Try workflow state first
+    let phaseStatus = "unknown";
+    try {
+      const wf = await getWorkflowState(ws.id);
+      phaseStatus = String((wf as Record<string, unknown>)?.phase_status ?? "unknown");
+    } catch {
+      // Fallback — workflow file may be missing
+    }
+
+    // Haiku heuristic — only run when JSON didn't already say completed
+    if (phaseStatus !== "completed" && lastText) {
+      try {
+        const detection = await detectPhaseCompletion(ws.phase, trimmed);
+        if (detection.completed && detection.confidence === "high") {
+          phaseStatus = "completed";
+        }
+      } catch {
+        // Detector failure is non-fatal
+      }
+    }
+
+    const nextPhase = getNextPhase(ws);
+
+    if (phaseStatus === "completed" && nextPhase) {
+      // Gate: completion phase requires either direct-develop branch or merged PR.
+      if (nextPhase === "completion" && !canAdvanceToCompletion(ws)) {
+        try { await refreshPrStatus(ws.id); } catch { /* non-fatal */ }
+        if (!canAdvanceToCompletion(ws)) {
+          const pr = prStatusMap.get(ws.id);
+          const prInfo = pr && pr.number > 0
+            ? `PR #${pr.number} state=${pr.state}${pr.url ? ` (${pr.url})` : ""}`
+            : "no PR detected";
+          const prompt =
+            `Phase '${ws.phase}' work is done, but the workflow cannot advance to 'completion' yet — ` +
+            `the PR has not been merged (${prInfo}).\n\n` +
+            `Do NOT update .workflow-state.json to 'completion'. Instead, monitor the PR: ` +
+            `address any new review feedback, fix failing checks, and wait for merge. ` +
+            `Only after the PR is merged should the phase advance.`;
+          return { prompt, advancing: false, nextPhase };
+        }
+      }
+      const prompt =
+        `The '${ws.phase}' phase is complete.\n\n` +
+        (trimmed ? `Your last turn ended with:\n${trimmed}\n\n` : "") +
+        `Advance the workflow now: update .workflow-state.json — set this feature's phase to '${nextPhase}' and phase_status to 'idle' (not yet started). ` +
+        `Once you actually begin the '${nextPhase}' phase work, flip phase_status to 'in_progress'. ` +
+        `Then begin the '${nextPhase}' phase per the system instructions. Do not redo '${ws.phase}'.`;
+      return { prompt, advancing: true, nextPhase };
+    }
+
+    const prompt =
+      `Resuming phase '${ws.phase}'.\n\n` +
+      (trimmed
+        ? `Your last turn ended with:\n${trimmed}\n\nContinue from there. `
+        : "") +
+      `If the deliverables for this phase are complete, update .workflow-state.json (set phase_status='completed' and advance phase) and proceed to the next phase. ` +
+      `Otherwise pick up where you left off — do not restart from scratch.`;
+    return { prompt, advancing: false, nextPhase };
+  }
+
+  async function handleWorkspaceTick(ws: WorkspaceInfo): Promise<void> {
+    if (autopilotInflight.has(ws.id)) return;
+    if (ws.repo_id !== activeRepo?.id) return;
+    if (ws.status !== "waiting") return;
+    if (sendingByWorkspace.get(ws.id) || reviewByWorkspace.has(ws.id)) return;
+    if (ws.id === creatingWsId) return;
+    if (autopilotPhaseAdvancing.has(ws.id)) return;
+    // Terminal: completion phase needs no more action
+    if (ws.phase === "completion") return;
+    // Workspace flagged Needs You — autopilot has nothing to do until the
+    // user resolves the blocker (clicks Continue, answers question, etc.)
+    // and explicitly resumes via onResumeAutopilot.
+    if (needsHumanByWorkspace.has(ws.id)) return;
+
+    const settings = repoSettings;
+    const autoApprovePlans = settings?.autopilot_auto_approve_plans ?? true;
+    const autoMerge = settings?.autopilot_auto_merge ?? false;
+
+    autopilotInflight.add(ws.id);
+    try {
+      // ── 1. Plan approval ────────────────────────────────
+      if (needsApprovalByWorkspace.has(ws.id)) {
+        if (!autoApprovePlans) {
+          needsHumanByWorkspace.set(ws.id, "Plan needs human approval");
+          addAutopilotEvent("needs_human", `Plan approval pending: ${ws.name}`, ws.id, ws.name);
+          return;
+        }
+        addAutopilotEvent("auto_answer", `Auto-approving plan for ${ws.name}`, ws.id, ws.name);
+        needsApprovalByWorkspace.delete(ws.id);
+        sendPrompt(ws.id, "Approved. Go with the answer you think is best.", "Auto-approving plan");
+        return;
+      }
+
+      // ── 2. Plan-mode finished ───────────────────────────
+      if (planModeByWorkspace.get(ws.id) === true) {
+        addAutopilotEvent("auto_answer", `Executing plan for ${ws.name}`, ws.id, ws.name);
+        planModeByWorkspace.set(ws.id, false);
+        sendPrompt(ws.id, "Execute the plan above. Do not ask for confirmation — just do it.", "Executing plan");
+        return;
+      }
+
+      // ── 3. PR submission phase: poll PR status ──────────
+      if (ws.phase === "pr_submission") {
+        if (!autopilotAnnounced.has(ws.id)) {
+          autopilotAnnounced.add(ws.id);
+          const label = ws.task_title ?? ws.name;
+          addAutopilotEvent("pr_polling", `Picked up ${label} — phase complete, monitoring PR for merge`, ws.id, ws.name);
+        }
+        const lastPolled = lastPrPolledAt.get(ws.id) ?? 0;
+        if (Date.now() - lastPolled < PR_POLL_INTERVAL_MS) return;
+        lastPrPolledAt.set(ws.id, Date.now());
+
+        await refreshPrStatus(ws.id);
+        const pr = prStatusMap.get(ws.id);
+        if (!pr || pr.state === "none") {
+          addAutopilotEvent("pr_polling", `${ws.name} — no PR detected yet`, ws.id, ws.name);
+          return;
+        }
+
+        if (pr.state === "merged") {
+          prFixAttempts.delete(ws.id);
+          addAutopilotEvent("pr_merged", `PR #${pr.number} merged for ${ws.name}`, ws.id, ws.name);
+          try {
+            const updated = await advancePhase(ws.id, "completion");
+            const idx = workspaces.findIndex(w => w.id === ws.id);
+            if (idx >= 0) workspaces[idx] = updated;
+            try { await clearSession(ws.id); } catch { /* non-fatal */ }
+          } catch { /* non-fatal */ }
+          return;
+        }
+        if (pr.state === "closed") {
+          prFixAttempts.delete(ws.id);
+          needsHumanByWorkspace.set(ws.id, "PR closed without merge");
+          addAutopilotEvent("needs_human", `PR closed without merge: ${ws.name}`, ws.id, ws.name);
+          return;
+        }
+        // open
+        if (pr.review_decision === "CHANGES_REQUESTED" || pr.review_decision === "APPROVED") {
+          try {
+            const updated = await advancePhase(ws.id, "pr_review");
+            const idx = workspaces.findIndex(w => w.id === ws.id);
+            if (idx >= 0) workspaces[idx] = updated;
+            try { await clearSession(ws.id); } catch { /* non-fatal */ }
+            addAutopilotEvent("phase_advance", `Advanced ${ws.name} to pr_review`, ws.id, ws.name);
+          } catch { /* non-fatal */ }
+          return;
+        }
+        if (pr.checks === "failing") {
+          // Pure AI classification: read agent's recent messages, decide what to do.
+          // No regex shortcuts. The classifier owns the decision.
+          const lastText = getLastAssistantText(ws.id, 4);
+          if (lastText) {
+            try {
+              const verdict = await classifyAgentBlocker(lastText);
+              console.log(`[classifyAgentBlocker] ${ws.name}: kind=${verdict.kind} confidence=${verdict.confidence} summary=${verdict.summary}`);
+              addAutopilotEvent("pr_polling", `Classifier: ${verdict.kind} (${verdict.confidence}) — ${verdict.summary}`, ws.id, ws.name);
+              if (verdict.kind === "external_blocker" || verdict.kind === "code_fix_impossible") {
+                const reason = `PR #${pr.number} checks failing — ${verdict.kind === "external_blocker" ? "external blocker" : "no code fix possible"}: ${verdict.summary}`;
+                needsHumanByWorkspace.set(ws.id, reason);
+                addAutopilotEvent("needs_human", reason, ws.id, ws.name);
+                return;
+              }
+              if (verdict.kind === "code_fix_attempted") {
+                addAutopilotEvent("pr_polling", `${ws.name} — fix already pushed, awaiting next CI run`, ws.id, ws.name);
+                return;
+              }
+            } catch (e) {
+              console.warn(`classifyAgentBlocker failed: ${e}`);
+              // Fall through to attempt-counter path
+            }
+          }
+          const attempts = prFixAttempts.get(ws.id) ?? 0;
+          if (attempts >= PR_FIX_MAX_ATTEMPTS) {
+            const reason = `PR #${pr.number} checks failing — ${attempts} fix attempts already sent. Needs human`;
+            needsHumanByWorkspace.set(ws.id, reason);
+            addAutopilotEvent("needs_human", reason, ws.id, ws.name);
+            return;
+          }
+          prFixAttempts.set(ws.id, attempts + 1);
+          addAutopilotEvent("pr_polling", `Checks failing on ${ws.name} — fix attempt ${attempts + 1}/${PR_FIX_MAX_ATTEMPTS}`, ws.id, ws.name);
+          sendPrompt(ws.id, `PR checks are failing. Investigate the failures at ${pr.url}/checks and fix them. If the failure is external (CI quota, infra outage, third-party rate limit) and not code-fixable, say so explicitly and stop — do not loop.`, "Fix failing checks");
+          return;
+        }
+        // Checks not failing → reset counter so a fresh failure later starts over.
+        if (prFixAttempts.has(ws.id)) prFixAttempts.delete(ws.id);
+        addAutopilotEvent("pr_polling", `PR #${pr.number} open, awaiting merge (${ws.name})`, ws.id, ws.name);
+        return;
+      }
+
+      // ── 4. PR review phase: pull comments, dispatch feedback ─
+      if (ws.phase === "pr_review") {
+        if (!autopilotAnnounced.has(ws.id)) {
+          autopilotAnnounced.add(ws.id);
+          const label = ws.task_title ?? ws.name;
+          addAutopilotEvent("pr_polling", `Picked up ${label} — watching PR review activity`, ws.id, ws.name);
+        }
+        const lastPolled = lastPrPolledAt.get(ws.id) ?? 0;
+        if (Date.now() - lastPolled < PR_POLL_INTERVAL_MS) return;
+        lastPrPolledAt.set(ws.id, Date.now());
+
+        const pr = prStatusMap.get(ws.id);
+        if (!pr || pr.number === 0) {
+          await refreshPrStatus(ws.id);
+        }
+        const prNow = prStatusMap.get(ws.id);
+        if (!prNow || prNow.number === 0) {
+          addAutopilotEvent("pr_polling", `${ws.name} — no PR detected yet`, ws.id, ws.name);
+          return;
+        }
+
+        const since = lastPrSyncAt.get(ws.id) ?? "";
+        const nowIso = new Date().toISOString();
+
+        let activity;
+        try {
+          activity = await getPrReviewActivity(activeRepo!.id, prNow.number, since);
+        } catch (e) {
+          addAutopilotEvent("error", `PR review fetch failed for ${ws.name}: ${e}`, ws.id, ws.name);
+          return;
+        }
+        lastPrSyncAt.set(ws.id, nowIso);
+
+        if (activity.state === "merged") {
+          addAutopilotEvent("pr_merged", `PR #${prNow.number} merged for ${ws.name}`, ws.id, ws.name);
+          try {
+            const updated = await advancePhase(ws.id, "completion");
+            const idx = workspaces.findIndex(w => w.id === ws.id);
+            if (idx >= 0) workspaces[idx] = updated;
+            try { await clearSession(ws.id); } catch { /* non-fatal */ }
+          } catch { /* non-fatal */ }
+          return;
+        }
+        if (activity.state === "closed") {
+          needsHumanByWorkspace.set(ws.id, "PR closed without merge");
+          addAutopilotEvent("needs_human", `PR closed without merge: ${ws.name}`, ws.id, ws.name);
+          return;
+        }
+
+        // Approved + green checks + mergeable — flag for user (auto-merge gated by setting; default off)
+        if (
+          activity.review_decision === "APPROVED" &&
+          activity.checks !== "failing" &&
+          activity.mergeable === "mergeable"
+        ) {
+          if (autoMerge) {
+            // Reserved for future implementation. For now, surface as needs_human.
+            needsHumanByWorkspace.set(ws.id, "PR approved + green — auto-merge enabled but not implemented");
+            addAutopilotEvent("needs_human", `Approved & green: ${ws.name} — ready to merge`, ws.id, ws.name);
+          } else {
+            needsHumanByWorkspace.set(ws.id, "PR approved + green — ready to merge");
+            addAutopilotEvent("needs_human", `Approved & green: ${ws.name} — ready to merge`, ws.id, ws.name);
+          }
+          return;
+        }
+
+        // New feedback to address
+        const hasNewFeedback =
+          activity.new_reviews.length > 0 || activity.new_comments.length > 0;
+        if (hasNewFeedback && activity.review_decision === "CHANGES_REQUESTED") {
+          const reviewBlock = activity.new_reviews
+            .filter(r => r.body || r.state)
+            .map(r => `**${r.author} (${r.state})**: ${r.body || "(no body)"}`)
+            .join("\n\n");
+          const commentBlock = activity.new_comments
+            .map(c => {
+              const loc = c.path ? `${c.path}${c.line ? `:${c.line}` : ""}` : "general";
+              return `- [${loc}] ${c.author}: ${c.body}`;
+            })
+            .join("\n");
+          const prompt =
+            `PR review feedback received on PR #${prNow.number}:\n\n` +
+            (reviewBlock ? `${reviewBlock}\n\n` : "") +
+            (commentBlock ? `File comments:\n${commentBlock}\n\n` : "") +
+            `Address each item, push the fixes, and reply on the PR when done.`;
+          addAutopilotEvent("pr_feedback", `Feeding PR feedback to ${ws.name}`, ws.id, ws.name);
+          sendPrompt(ws.id, prompt, "Addressing PR feedback");
+          return;
+        }
+
+        addAutopilotEvent("pr_polling", `PR #${prNow.number} awaiting feedback (${ws.name})`, ws.id, ws.name);
+        return;
+      }
+
+      // ── 5. Question handling for non-PR phases ───────────
+      const lastText = getLastAssistantText(ws.id);
+      if (lastText) {
+        const hasQuestion = lastText.split("\n").some(line => line.trimEnd().endsWith("?"));
+        if (hasQuestion) {
+          // If text changed since last classification, retry; else respect prior needs_human flag.
+          clearNeedsHumanIfTextChanged(ws.id, lastText);
+          if (needsHumanByWorkspace.has(ws.id)) return;
+
+          lastClassifiedText.set(ws.id, textHash(lastText));
+          try {
+            const result = await suggestReplies(lastText);
+            if (result.confidence === "low" || result.replies.length === 0) {
+              const reason = `Question needs human: ${lastText.slice(0, 120)}`;
+              needsHumanByWorkspace.set(ws.id, reason);
+              addAutopilotEvent("needs_human", reason, ws.id, ws.name);
+              return;
+            }
+            addAutopilotEvent("auto_answer", `Auto-answering "${result.replies[0]}" for ${ws.name}`, ws.id, ws.name);
+            sendPrompt(ws.id, result.replies[0]);
+            return;
+          } catch {
+            // Classifier itself failed — don't risk a wrong auto-answer; flag as needs_human.
+            needsHumanByWorkspace.set(ws.id, "Reply classifier failed — review the question");
+            addAutopilotEvent("needs_human", `Classifier failed for ${ws.name}`, ws.id, ws.name);
+            return;
+          }
+        }
+      }
+
+      // ── 6. Idle workspace mid-workflow: context-aware continue or advance ─
+      if (
+        ws.phase === "brainstorming" ||
+        ws.phase === "prd_creation" ||
+        ws.phase === "prd_splitting" ||
+        ws.phase === "implementation"
+      ) {
+        const built = await buildContinuePrompt(ws);
+        if (built.advancing) {
+          // Phase advance — drop stale claude session so new phase starts fresh
+          try { await clearSession(ws.id); } catch { /* non-fatal */ }
+          autopilotPhaseAdvancing.add(ws.id);
+          addAutopilotEvent(
+            "phase_advance",
+            `Advancing ${ws.name}: ${ws.phase} → ${built.nextPhase ?? "?"}`,
+            ws.id,
+            ws.name,
+          );
+        } else {
+          addAutopilotEvent("continue", `Resuming ${ws.name} (${ws.phase})`, ws.id, ws.name);
+        }
+        sendPrompt(ws.id, built.prompt, built.advancing ? `Advance ${ws.phase}` : `Continue ${ws.phase}`);
+        return;
+      }
+    } finally {
+      autopilotInflight.delete(ws.id);
+    }
   }
 
   async function evaluateAutopilot() {
     if (!autopilotEnabled || !activeRepo || autopilotEvaluating) return;
     autopilotEvaluating = true;
     try {
-      // Cleanup: clear PR-pending flag for workspaces that now have a PR
-      for (const wsId of autopilotPrPending) {
-        const pr = prStatusMap.get(wsId);
-        if (pr && pr.state !== "none") autopilotPrPending.delete(wsId);
-      }
-
-      // 0. Auto-answer: if an agent is waiting and asking a question, respond automatically
-      for (const ws of workspaces) {
-        if (ws.repo_id !== activeRepo.id) continue;
-        if (AUTOPILOT_BLACKLISTED_BRANCHES.has(ws.branch)) continue;
-        if (ws.status !== "waiting" || sendingByWorkspace.get(ws.id) || reviewByWorkspace.has(ws.id)) continue;
-        if (ws.id === creatingWsId) continue;
-
-        // Plan-mode workspace finished planning — execute the plan
-        if (planModeByWorkspace.get(ws.id) === true) {
-          addAutopilotEvent("auto_answer", `Executing plan for ${ws.name}`, ws.id, ws.name);
-          planModeByWorkspace.set(ws.id, false);
-          sendPrompt(ws.id, "Execute the plan above. Do not ask for confirmation — just do it.", "Executing plan");
-          return;
-        }
-
-        const lastText = getLastAssistantText(ws.id);
-        if (!lastText) continue;
-
-        // Check if last message ends with a question
-        const hasQuestion = lastText.split("\n").some(line => line.trimEnd().endsWith("?"));
-        if (!hasQuestion) continue;
-
-        // Use AI to decide what to respond
-        try {
-          const replies = await suggestReplies(lastText);
-          if (replies.length > 0) {
-            addAutopilotEvent("auto_answer", `Auto-answering "${replies[0]}" for ${ws.name}`, ws.id, ws.name);
-            sendPrompt(ws.id, replies[0]);
-            return;
-          }
-        } catch {
-          // If AI fails, just say "Yes, proceed"
-          addAutopilotEvent("auto_answer", `Auto-answering "Yes, proceed" for ${ws.name}`, ws.id, ws.name);
-          sendPrompt(ws.id, "Yes, proceed.");
-          return;
-        }
-      }
-
-      // 1. Handle completed reviews first — finalize in-flight work before starting new
-      for (const ws of workspaces) {
-        if (ws.repo_id !== activeRepo.id) continue;
-        if (AUTOPILOT_BLACKLISTED_BRANCHES.has(ws.branch)) continue;
-        const review = reviewByWorkspace.get(ws.id);
-        if (review?.status !== "complete") continue;
-
-        const kind = resultKind(review.resultMarkdown);
-        if (kind === "clean" || kind === "failed") {
-          // No issues or review failed → create PR, done with this workspace
-          const pr = prStatusMap.get(ws.id);
-          if (!pr || pr.state === "none") {
-            addAutopilotEvent("pr_created", `Creating PR for ${ws.name} (review: ${kind})`, ws.id, ws.name);
-            reviewByWorkspace.delete(ws.id);
-            autoReviewCount.delete(ws.id);
-            autopilotPrPending.add(ws.id);
-            triggerPrAction(ws.id, { skipMerge: true });
-            return;
-          }
-          reviewByWorkspace.delete(ws.id);
-          autoReviewCount.delete(ws.id);
-        } else if (kind === "issues") {
-          // Send issues back to agent to fix, then it'll come back for another review cycle
-          addAutopilotEvent("review_done", `Review found issues on ${ws.name}, sending fixes`, ws.id, ws.name);
-          sendPrompt(ws.id, `The code review found these issues. Fix them all:\n\n${review.resultMarkdown}`, "Fixing review issues");
-          reviewByWorkspace.delete(ws.id);
-          return;
-        }
-      }
-
-      // 2. Auto-pickup: spawn from next ready TODO if under limit (skip blocked)
+      // 1. Auto-pickup: spawn from ready TODO until concurrency budget filled
       const readyTodos = todos.filter(t => t.ready && !isTodoBlocked(t));
       if (activeAgentCount < maxConcurrentAgents && !creatingWsId && readyTodos.length > 0) {
-        // Pick from prioritized list, or first ready todo
         const nextId = autopilotPrioritizedIds.find(id => readyTodos.some(t => t.id === id))
           ?? readyTodos[0].id;
         const todo = readyTodos.find(t => t.id === nextId);
         if (todo) {
           addAutopilotEvent("spawn", `Spawning agent for "${todo.title}"`, undefined, todo.title);
           handleSpawnFromTodo(todo.id);
-          return;
         }
       }
 
-      // 3. Auto-review: for in-progress workspaces that are idle with diffs
-      //    Skip if PR creation already in flight, or reviewed MAX_AUTO_REVIEW_CYCLES times.
-      for (const ws of inProgressWs) {
-        if (AUTOPILOT_BLACKLISTED_BRANCHES.has(ws.branch)) continue;
-        if (autopilotPrPending.has(ws.id)) continue;
-        if (ws.status !== "waiting" || sendingByWorkspace.get(ws.id) || reviewByWorkspace.has(ws.id)) continue;
-        if (ws.id === creatingWsId) continue;
-        if (autopilotErrorWs.has(ws.id)) { autopilotErrorWs.delete(ws.id); continue; }
-        const cc = changeCounts.get(ws.id);
-        if (cc && (cc.additions > 0 || cc.deletions > 0)) {
-          const cycles = autoReviewCount.get(ws.id) ?? 0;
-          if (cycles >= MAX_AUTO_REVIEW_CYCLES) {
-            // Hit review cap — skip review, go straight to PR
-            addAutopilotEvent("pr_created", `Review cap reached for ${ws.name}, creating PR`, ws.id, ws.name);
-            autoReviewCount.delete(ws.id);
-            autopilotPrPending.add(ws.id);
-            triggerPrAction(ws.id, { skipMerge: true });
-            return;
-          }
-          autoReviewCount.set(ws.id, cycles + 1);
-          addAutopilotEvent("review_start", `Auto-reviewing ${ws.name} (${cycles + 1}/${MAX_AUTO_REVIEW_CYCLES})`, ws.id, ws.name);
-          triggerReview(ws.id);
-          return;
-        }
-      }
+      // 2. Process every eligible workspace in parallel (each guarded by autopilotInflight)
+      const repoId = activeRepo.id;
+      const candidates = workspaces.filter(w => w.repo_id === repoId);
+      await Promise.all(candidates.map(ws => handleWorkspaceTick(ws).catch(e => {
+        addAutopilotEvent("error", `Tick failed for ${ws.name}: ${e}`, ws.id, ws.name);
+      })));
 
-      // 4. Auto-conflict-resolution and failing checks for open PRs
-      for (const ws of reviewWs) {
-        if (AUTOPILOT_BLACKLISTED_BRANCHES.has(ws.branch)) continue;
-        if (sendingByWorkspace.get(ws.id)) continue;
-        const pr = prStatusMap.get(ws.id);
-        if (pr?.mergeable === "conflicting") {
-          addAutopilotEvent("conflict_resolve", `Resolving conflicts on ${ws.name}`, ws.id, ws.name);
-          triggerPrAction(ws.id, { skipMerge: true });
-          return;
-        }
-        if (pr?.checks === "failing") {
-          addAutopilotEvent("auto_answer", `Fixing failing checks on ${ws.name}`, ws.id, ws.name);
-          triggerPrAction(ws.id, { skipMerge: true });
-          return;
+      // 3. Stop condition: emit "done" once when nothing left to do
+      const allCompletion = candidates.length > 0 && candidates.every(w => w.phase === "completion");
+      const noTodosLeft = readyTodos.length === 0 && todos.filter(t => t.repo_id === repoId).length === 0;
+      if (allCompletion && noTodosLeft) {
+        const lastEvt = autopilotEvents[autopilotEvents.length - 1];
+        if (!lastEvt || lastEvt.type !== "done") {
+          addAutopilotEvent("done", "All workspaces completed");
         }
       }
     } finally {
@@ -1456,6 +2241,15 @@
   // Called when autopilot is toggled on — fetch resources, prioritize, evaluate.
   // NOT a $effect — avoids reactive loops that re-trigger on state mutations.
   async function onAutopilotActivated() {
+    // Force first tick to actually poll PR status (don't inherit a stale
+    // timestamp from a prior autopilot session, which would silently skip
+    // every workspace and make autopilot look dead).
+    if (activeRepo) {
+      for (const ws of workspaces) {
+        if (ws.repo_id === activeRepo.id) lastPrPolledAt.delete(ws.id);
+      }
+    }
+    autopilotAnnounced.clear();
     getSystemResources().then(res => {
       // Claude agents are I/O-bound, not memory-hungry. Use total RAM (not available — macOS
       // reports free-minus-cache which is always tiny) and be generous with the ratio.
@@ -1465,8 +2259,21 @@
     // all tasks spawn unconditionally because depends_on is still empty.
     await updateDependencies();
     await reprioritizeTodos();
-    rebuildStaging();
     evaluateAutopilot();
+    // Background ticker: drives idle PR-phase workspaces and catches missed events.
+    if (autopilotTickHandle) clearInterval(autopilotTickHandle);
+    autopilotTickHandle = setInterval(() => {
+      if (autopilotEnabled) evaluateAutopilot();
+    }, AUTOPILOT_TICK_MS);
+  }
+
+  function onAutopilotDeactivated() {
+    if (autopilotTickHandle) {
+      clearInterval(autopilotTickHandle);
+      autopilotTickHandle = null;
+    }
+    autopilotInflight.clear();
+    autopilotAnnounced.clear();
   }
 
   async function handleAutopilotCommand(command: string) {
@@ -1526,6 +2333,7 @@
 
     const repoId = activeRepo.id;
     const tempId = `creating-${crypto.randomUUID()}`;
+    const todoSlug = todo.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || `todo-${todoId}`;
     const placeholder: WorkspaceInfo = {
       id: tempId,
       name: "Creating...",
@@ -1538,6 +2346,11 @@
       task_title: todo.title,
       task_description: todo.description || null,
       source_todo_id: todoId,
+      phase: "implementation",
+      task_type: todo.taskType ?? "feature",
+      skip_wireframe: false,
+      feature_slug: todoSlug,
+      prd_url: todo.prdUrl ?? null,
     };
     creatingWsId = tempId;
     workspaces.push(placeholder);
@@ -1547,7 +2360,15 @@
     handleRemoveTodo(todoId);
 
     try {
-      const ws = await createWorkspace(repoId, todo.title, todo.description || undefined, todoId);
+      const ws = await bindWorkspace({
+        repoId,
+        featureSlug: todoSlug,
+        taskTitle: todo.title,
+        taskDescription: todo.description || undefined,
+        taskType: todo.taskType ?? "feature",
+        skipWireframe: false,
+        prdUrl: todo.prdUrl,
+      });
       const idx = workspaces.findIndex((w) => w.id === tempId);
       if (idx >= 0) workspaces[idx] = ws;
       selectedWsId = ws.id;
@@ -1555,19 +2376,10 @@
       if (todo.planMode) planModeByWorkspace.set(ws.id, true);
       if (todo.model) modelByWorkspace.set(ws.id, todo.model);
 
-      // Set provider override if task specifies a non-default provider
-      if (todo.provider) {
-        switchWorkspaceProvider(ws.id, todo.provider).then(() => {
-          getWorkspaceProviderInfo(ws.id).then((info) => {
-            providerInfoByWorkspace.set(ws.id, info);
-          }).catch(() => {});
-        }).catch(() => {});
-      } else {
-        // Load default provider info for the new workspace
-        getWorkspaceProviderInfo(ws.id).then((info) => {
-          providerInfoByWorkspace.set(ws.id, info);
-        }).catch(() => {});
-      }
+      // Load default provider info for the new workspace
+      getWorkspaceProviderInfo(ws.id).then((info) => {
+        providerInfoByWorkspace.set(ws.id, info);
+      }).catch(() => {});
 
       // Build prompt from title + description
       const promptText = todo.description
@@ -1631,6 +2443,8 @@
     chatExpanded = true;
     refreshPrStatus(wsId);
     refreshBaseUpdates(wsId);
+    // Just open the workspace chat panel — do NOT spawn a new agent.
+    // The existing session (if any) is resumed via the persisted session_id.
   }
 
   // ── Workspace handlers ────────────────────────────────
@@ -1665,12 +2479,149 @@
     planModeByWorkspace.delete(wsId);
     thinkingModeByWorkspace.delete(wsId);
     modelByWorkspace.delete(wsId);
+    needsHumanByWorkspace.delete(wsId);
+    lastClassifiedText.delete(wsId);
+    lastPrSyncAt.delete(wsId);
+    lastPrPolledAt.delete(wsId);
+    autopilotInflight.delete(wsId);
 
     removeWorkspace(wsId).catch((e) => {
       // Restore on failure
       if (removed) workspaces.push(removed);
       addToast(String(e));
     });
+  }
+
+  async function syncWorkspacePhase(wsId: string) {
+    const ws = workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+    try {
+      const content = await readWorkspaceFile(wsId, ".workflow-state.json");
+      const stateJson = JSON.parse(content);
+      const features = stateJson.features;
+      if (features && features[ws.feature_slug]) {
+        const phaseStr = features[ws.feature_slug].phase || "todo";
+        const newPhase = phaseStr as WorkflowPhase;
+        if (newPhase !== ws.phase) {
+          const updated = await advancePhase(wsId, newPhase);
+          const idx = workspaces.findIndex((w) => w.id === wsId);
+          if (idx >= 0) workspaces[idx] = updated;
+        }
+      }
+    } catch {
+      // File may not exist yet — ignore
+    }
+  }
+
+  /**
+   * Two-session JJ setup orchestrator. Triggered by `jj_workspace_path` event.
+   *
+   * Session 1 (setup, phase=todo, cwd=scratch) emitted WORKSPACE_PATH. Its
+   * job is done — fire-and-forget. We:
+   *   1. Bind the new path on the workspace (clears stale session_id).
+   *   2. Force-advance phase out of `todo` to `brainstorming` (idempotent if
+   *      agent already wrote .workflow-state.json).
+   *   3. Sync from .workflow-state.json (in case agent advanced further).
+   *   4. Kill session 1 — no trailing tool calls.
+   *   5. Spawn session 2 in the new path with a phase-appropriate prompt.
+   *      That session's id becomes the persistent one for the rest of the task.
+   */
+  async function handleJjWorkspacePathEvent(wsId: string, path: string) {
+    let updatedWs: WorkspaceInfo;
+    try {
+      updatedWs = await updateJjWorkspacePath(wsId, path);
+    } catch (e) {
+      console.error("Failed to update JJ workspace path:", e);
+      return;
+    }
+    let idx = workspaces.findIndex((w) => w.id === wsId);
+    if (idx >= 0) workspaces[idx] = updatedWs;
+
+    if (updatedWs.phase === "todo") {
+      try {
+        const advanced = await advancePhase(wsId, "brainstorming");
+        idx = workspaces.findIndex((w) => w.id === wsId);
+        if (idx >= 0) workspaces[idx] = advanced;
+      } catch (e) {
+        console.warn("Failed to advance phase after JJ setup:", e);
+      }
+    }
+    await syncWorkspacePhase(wsId);
+
+    // Session 1 is fire-and-forget. Kill before spawning session 2 so the
+    // backend's session_ids slot is clear for the new session's id capture.
+    try { await killSetupAgent(wsId); } catch { /* non-fatal */ }
+    setSending(wsId, false);
+    agentTaskByWorkspace.delete(wsId);
+
+    // Session 2 — persistent session in the new jj path.
+    const ws = workspaces.find((w) => w.id === wsId);
+    if (ws && ws.jj_workspace_path && ws.phase !== "todo") {
+      const phasePrompt = getPhaseAdvancePrompt(ws, ws.phase as WorkflowPhase);
+      sendPrompt(wsId, phasePrompt, `Start ${ws.phase}`).catch((e) => addToast(String(e)));
+    }
+  }
+
+  async function handleContinueWorkspace(wsId: string) {
+    const ws = workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+
+    // Sync phase from .workflow-state.json before continuing
+    await syncWorkspacePhase(wsId);
+
+    if (needsApprovalByWorkspace.has(wsId) || planModeByWorkspace.get(wsId) === true) {
+      // Agent is waiting for approval — inline plan content into prompt
+      needsApprovalByWorkspace.delete(wsId);
+      planModeByWorkspace.set(wsId, false);
+      sendPrompt(wsId, buildApprovePrompt(wsId), "Approving plan");
+      addAutopilotEvent("auto_answer", `User approved plan for workspace`, wsId);
+    } else {
+      // Normal continue — context-aware prompt with phase + last summary
+      const built = await buildContinuePrompt(ws);
+      if (
+        ws.phase === "pr_review" &&
+        built.nextPhase === "completion" &&
+        !built.advancing &&
+        !canAdvanceToCompletion(ws)
+      ) {
+        const pr = prStatusMap.get(wsId);
+        addToast(
+          pr && pr.number > 0
+            ? `Cannot complete: PR #${pr.number} not merged yet.`
+            : "Cannot complete: no merged PR detected.",
+        );
+      }
+      sendPrompt(wsId, built.prompt, built.advancing ? "Advancing phase" : "Continuing work");
+      addAutopilotEvent(
+        built.advancing ? "phase_advance" : "auto_answer",
+        built.advancing
+          ? `User advanced ${ws.name} (phase complete)`
+          : `User prompted workspace to continue`,
+        wsId,
+      );
+    }
+  }
+
+  async function handleViewPrd(wsId: string) {
+    const ws = workspaces.find((w) => w.id === wsId);
+    if (!ws) return;
+    // Try common PRD paths
+    const prdPaths = [
+      `docs/prd/${ws.feature_slug}.md`,
+      `docs/prd/${ws.feature_slug}/prd.md`,
+      `docs/${ws.feature_slug}.md`,
+      `prd/${ws.feature_slug}.md`,
+    ];
+    for (const relPath of prdPaths) {
+      try {
+        const fullPath = `${ws.worktree_path}/${relPath}`;
+        await openFile(fullPath);
+        return;
+      } catch {
+        // Try next path
+      }
+    }
+    addToast("PRD file not found. Expected at docs/prd/<feature-slug>.md");
   }
 
   async function handleRemoveAllDone() {
@@ -1697,6 +2648,11 @@
       changeCounts.delete(wsId);
       planModeByWorkspace.delete(wsId);
       thinkingModeByWorkspace.delete(wsId);
+      needsHumanByWorkspace.delete(wsId);
+      lastClassifiedText.delete(wsId);
+      lastPrSyncAt.delete(wsId);
+      lastPrPolledAt.delete(wsId);
+      autopilotInflight.delete(wsId);
 
       removeWorkspace(wsId).catch((e) => {
         addToast(String(e));
@@ -1747,6 +2703,8 @@
           } else {
             addTurnTokens(wsId, event.input_tokens, event.output_tokens);
           }
+        } else if (event.type === "jj_workspace_path") {
+          void handleJjWorkspacePathEvent(wsId, event.path);
         } else if (event.type === "done") {
           setSending(wsId, false);
           agentTaskByWorkspace.delete(wsId);
@@ -1878,6 +2836,9 @@
   async function handleSend(prompt: string, images: PastedImage[] = [], mentions: Mention[] = [], planMode: boolean = false) {
     if (!selectedWsId || reviewByWorkspace.has(selectedWsId)) return;
     const wsId = selectedWsId;
+    // User intervened — clear autopilot needs_human flag so the loop can resume.
+    needsHumanByWorkspace.delete(wsId);
+    lastClassifiedText.delete(wsId);
     const thinkingMode = thinkingModeByWorkspace.get(wsId) ?? repoSettings?.default_thinking ?? false;
     const model = modelByWorkspace.get(wsId) ?? "";
 
@@ -2138,21 +3099,6 @@
     }
   }
 
-  async function handleProviderSwitch(wsId: string, provider: AgentProvider) {
-    try {
-      await switchWorkspaceProvider(wsId, provider);
-      // Insert a divider message in chat
-      addActionMessage(wsId, crypto.randomUUID(), `Switched to ${provider === "codex" ? "Codex" : "Claude"}`);
-      // Refresh provider info for this workspace
-      const info = await getWorkspaceProviderInfo(wsId);
-      providerInfoByWorkspace.set(wsId, info);
-      // Reset model selection (models differ between providers)
-      modelByWorkspace.delete(wsId);
-    } catch (e) {
-      addToast(String(e));
-    }
-  }
-
   function formatToolTask(toolName: string, inputPreview?: string): string {
     const verbs: Record<string, string> = {
       Read: "Reading",
@@ -2248,6 +3194,10 @@
           } else {
             addTurnTokens(wsId, event.input_tokens, event.output_tokens);
           }
+        } else if (event.type === "jj_workspace_path") {
+          updateJjWorkspacePath(wsId, event.path).catch((e) => {
+            console.error("Failed to update JJ workspace path:", e);
+          });
         } else if (event.type === "done") {
           review.status = "complete";
           reviewByWorkspace.set(wsId, { ...review });
@@ -2279,12 +3229,16 @@
   const refreshPrStatus = async (wsId: string): Promise<boolean> => {
     const changed = await _refreshPrStatus(wsId, prStatusMap);
     if (changed) {
-      rebuildStaging();
       const pr = prStatusMap.get(wsId);
-      if (pr && pr.state !== "none") autopilotPrPending.delete(wsId);
+      if (pr && pr.state === "open") {
+        refreshChangeCounts(wsId);
+      }
     }
     return changed;
   };
+
+  // Check if the active repo is a workflow master folder (not a git repo)
+  let isWorkflowMaster = $derived(activeRepo?.is_workflow_workspace ?? false);
   const refreshBaseUpdates = (wsId: string) => _refreshBaseUpdates(wsId, baseBehindMap);
 
   async function handleUpdateBranch() {
@@ -2328,204 +3282,74 @@
 
 {#if !activeRepo}
   <div class="home-screen">
-    <div class="home-content">
-      <!-- GitHub profiles section -->
-      <div class="home-section">
-        <div class="home-section-header">GitHub</div>
-        {#if ghCheckLoading}
-          <div class="gh-loading">
-            <div class="spinner"></div>
-            <span>Checking GitHub CLI...</span>
-          </div>
-        {:else if !ghStatus?.installed}
-          <div class="gh-notice compact">
-            <span>GitHub CLI not installed.</span>
-            <code class="cli-cmd">brew install gh</code>
-            <button class="retry-btn" onclick={checkGhStatus}>Retry</button>
-          </div>
-        {:else if !ghStatus?.authenticated}
-          {#if ghAuthInProgress}
-            <div class="gh-auth-status">
-              <div class="spinner"></div>
-              {#if ghAuthCode}
-                <span>Enter code <code class="device-code">{ghAuthCode}</code> in your browser</span>
-              {:else}
-                <span>Opening browser...</span>
-              {/if}
-              <button class="retry-btn" onclick={async () => { await cancelGhAuthLogin(); }}>Cancel</button>
+    <div class="home-center">
+      <!-- Folders list / Add folder -->
+      <div class="folders-block">
+        {#each repos as repo (repo.id)}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="folder-row"
+            onclick={() => selectRepo(repo)}
+            onkeydown={(e) => { if (e.key === "Enter") selectRepo(repo); }}
+            tabindex="0"
+            role="button"
+          >
+            <div class="folder-meta">
+              <span class="folder-name">{repo.display_name}</span>
+              <span class="folder-path">{repo.path}</span>
             </div>
-          {:else}
-            <button class="connect-gh-btn" onclick={handleGhLogin}>
-              Connect GitHub Account
-            </button>
-          {/if}
-        {:else}
-          <div class="profile-pills">
-            {#each ghStatus.profiles as profile}
-              <button
-                class="profile-pill"
-                class:selected={selectedProfile === profile.login}
-                onclick={() => { selectedProfile = profile.login; }}
-              >
-                {profile.login}
-                {#if profile.active}
-                  <span class="profile-active-dot"></span>
-                {/if}
-              </button>
-            {/each}
-            {#if !ghAuthInProgress}
-              <button
-                class="profile-pill add-profile"
-                onclick={handleGhLogin}
-              >+</button>
-            {/if}
+            <button
+              class="folder-remove"
+              title="Remove"
+              onclick={(e) => { e.stopPropagation(); handleRemoveRepoFromHome(repo.id); }}
+            >&times;</button>
           </div>
-          {#if ghAuthInProgress}
-            <div class="gh-auth-status">
-              <div class="spinner"></div>
-              {#if ghAuthCode}
-                <span>Enter code <code class="device-code">{ghAuthCode}</code> in your browser</span>
-              {:else}
-                <span>Opening browser...</span>
-              {/if}
-              <button class="retry-btn" onclick={async () => { await cancelGhAuthLogin(); }}>Cancel</button>
-            </div>
-          {/if}
+        {/each}
+
+        <button
+          class="add-folder-btn"
+          disabled={!toolsCheck?.all_installed}
+          title={toolsCheck?.all_installed ? "" : "Install all required tools first"}
+          onclick={handleOpenRepoWithProfile}
+        >
+          + Add folder
+        </button>
+        {#if repos.length === 0}
+          <span class="add-folder-hint">Pick a folder containing <code>.agentic-workflows</code></span>
         {/if}
       </div>
 
-      <!-- Repositories section -->
-      <div class="home-section repos-section">
-        <div class="home-section-header">Repositories</div>
-
-        <div class="repo-search-bar">
-          <input
-            type="text"
-            placeholder={selectedProfile ? `Search local or ${selectedProfile}'s GitHub repos...` : "Filter repositories..."}
-            value={repoSearch}
-            oninput={(e) => handleRepoSearch(e.currentTarget.value)}
-          />
-        </div>
-
-        <div class="repo-list">
-          <!-- Local repos -->
-          {#each filteredRepos as repo (repo.id)}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div class="repo-row" onclick={() => selectRepo(repo)} onkeydown={(e) => { if (e.key === "Enter") selectRepo(repo); }} tabindex="0" role="button">
-              <span class="repo-row-name">{repo.display_name}</span>
-              <span class="repo-row-right">
-                {#if repo.gh_profile}
-                  <span class="repo-row-profile">{repo.gh_profile}</span>
-                {/if}
-                <button
-                  class="repo-row-remove"
-                  title="Remove repository"
-                  onclick={(e) => { e.stopPropagation(); handleRemoveRepoFromHome(repo.id); }}
-                >&times;</button>
-              </span>
-              <span class="repo-row-path">{repo.path}</span>
-            </div>
-          {/each}
-
-          <!-- GitHub results (when searching) -->
-          {#if repoSearch && selectedProfile}
-            {#if loadingRepos}
-              <div class="gh-loading">
-                <div class="spinner"></div>
-                <span>Searching GitHub...</span>
-              </div>
-            {:else if ghSearchTriggered && filteredGhRepos.length > 0}
-              <div class="repo-divider">
-                <span>from GitHub</span>
-              </div>
-              {#each filteredGhRepos as repo}
-                <button
-                  class="repo-row gh"
-                  disabled={cloning}
-                  onclick={() => handleCloneRepo(repo)}
-                >
-                  <span class="repo-row-name">{repo.full_name.split("/").pop()}</span>
-                  <span class="repo-row-profile">{repo.full_name}</span>
-                  {#if repo.description}
-                    <span class="repo-row-desc">{repo.description}</span>
-                  {/if}
-                </button>
-              {/each}
-            {:else if ghSearchTriggered && filteredGhRepos.length === 0 && filteredRepos.length === 0}
-              <div class="empty-results">No repositories found matching "{repoSearch}"</div>
+      <!-- Status checklist row -->
+      <div class="status-row">
+        <span class="status-item" class:status-ok={statusGhOk} class:status-bad={!statusGhOk}>
+          <span class="status-mark">{statusGhOk ? "✓" : "✗"}</span> github
+        </span>
+        <span class="status-item" class:status-ok={statusGhCliOk} class:status-bad={!statusGhCliOk}>
+          <span class="status-mark">{statusGhCliOk ? "✓" : "✗"}</span> gh
+        </span>
+        <span class="status-item" class:status-ok={statusLarkOk} class:status-bad={!statusLarkOk}>
+          <span class="status-mark">{statusLarkOk ? "✓" : "✗"}</span> lark-cli
+        </span>
+        <span class="status-item" class:status-ok={statusGitOk} class:status-bad={!statusGitOk}>
+          <span class="status-mark">{statusGitOk ? "✓" : "✗"}</span> git
+        </span>
+        <span class="status-item" class:status-ok={statusClaudeOk} class:status-bad={!statusClaudeOk}>
+          <span class="status-mark">{statusClaudeOk ? "✓" : "✗"}</span> claude
+        </span>
+        {#if !statusGhOk && ghStatus?.installed && !ghStatus?.authenticated && !ghAuthInProgress}
+          <button class="status-action" onclick={handleGhLogin}>Connect GitHub</button>
+        {/if}
+        {#if ghAuthInProgress}
+          <span class="status-auth">
+            {#if ghAuthCode}
+              code <code class="device-code">{ghAuthCode}</code> in browser
+            {:else}
+              opening browser…
             {/if}
-          {/if}
-
-          {#if !repoSearch && repos.length === 0}
-            <div class="empty-results">No repositories yet. Search GitHub above or open a local folder.</div>
-          {/if}
-        </div>
-
-        {#if cloning}
-          <div class="gh-loading">
-            <div class="spinner"></div>
-            <span>Cloning repository...</span>
-          </div>
-        {:else if selectedProfile && repoSearch.trim() && /^[a-zA-Z0-9._-]+$/.test(repoSearch.trim())}
-          {#if !showCreateForm}
-            <button
-              class="open-repo-btn secondary"
-              onclick={() => { createName = repoSearch.trim(); showCreateForm = true; }}
-            >
-              Create "{repoSearch.trim()}" on GitHub
-            </button>
-          {:else}
-            <div class="create-repo-form">
-              <input
-                type="text"
-                class="create-input"
-                placeholder="Repository name"
-                bind:value={createName}
-              />
-              <input
-                type="text"
-                class="create-input"
-                placeholder="Description (optional)"
-                bind:value={createDescription}
-              />
-              <div class="create-options">
-                <div class="visibility-toggle">
-                  <button
-                    class="vis-btn"
-                    class:selected={createPrivate}
-                    onclick={() => (createPrivate = true)}
-                  >Private</button>
-                  <button
-                    class="vis-btn"
-                    class:selected={!createPrivate}
-                    onclick={() => (createPrivate = false)}
-                  >Public</button>
-                </div>
-                <label class="readme-check">
-                  <input type="checkbox" bind:checked={createReadme} />
-                  Add README
-                </label>
-              </div>
-              <div class="create-actions">
-                <button
-                  class="open-repo-btn"
-                  disabled={!createName.trim() || creating}
-                  onclick={handleCreateRepo}
-                >Create & Open</button>
-                <button
-                  class="open-repo-btn secondary"
-                  onclick={() => (showCreateForm = false)}
-                >Cancel</button>
-              </div>
-            </div>
-          {/if}
+            <button class="status-action" onclick={async () => { await cancelGhAuthLogin(); }}>cancel</button>
+          </span>
         {/if}
-
-        {#if selectedProfile}
-          <button class="open-repo-btn secondary" onclick={handleOpenRepoWithProfile}>
-            Add local repo as {selectedProfile}
-          </button>
-        {/if}
+        <button class="status-recheck" onclick={() => { refreshToolsCheck(); checkGhStatus(); }}>Recheck</button>
       </div>
     </div>
   </div>
@@ -2544,7 +3368,7 @@
       onSettings={() => (showSettings = true)}
       onGoHome={() => { cleanupPlanTerminals(); planView = "kanban"; if (activeRepo) saveAutopilotForRepo(activeRepo.id); activeRepo = null; }}
       {autopilotEnabled}
-      onAutopilotToggle={() => { autopilotEnabled = !autopilotEnabled; if (autopilotEnabled) onAutopilotActivated(); }}
+      onAutopilotToggle={() => { autopilotEnabled = !autopilotEnabled; if (autopilotEnabled) onAutopilotActivated(); else onAutopilotDeactivated(); }}
       autopilotStatus={autopilotEnabled ? `${activeAgentCount}/${maxConcurrentAgents} agents · ${todos.filter(t => t.ready).length} queued` : undefined}
       onShowDepGraph={() => { showDepGraph = !showDepGraph; }}
       {planView}
@@ -2559,7 +3383,7 @@
         onReviewNow={() => {
           selectedWsId = reviewAlertWs!.id;
           appMode = "work";
-          activeTab = "diff";
+          activeTab = "prd";
         }}
       />
     {/if}
@@ -2612,7 +3436,6 @@
             stagingConflictingCount={stagingConflictingBranches.length}
             contextWarning={contextBuildStatus !== "built"}
             {providerInfoByWorkspace}
-            onProviderSwitch={handleProviderSwitch}
             onPrAction={handlePrAction}
             onUpdateBranch={handleUpdateBranch}
             onReview={handleReview}
@@ -2654,6 +3477,63 @@
               reviewByWorkspace.delete(wsId);
               sendPrompt(wsId, `Address all issues from this code review:\n\n${markdown}`, "Addressing review").catch((e) => { addToast(String(e)); });
             }}
+            needsHumanReason={selectedWsId ? (needsHumanByWorkspace.get(selectedWsId) ?? null) : null}
+            onResumeAutopilot={() => {
+              if (!selectedWsId) return;
+              needsHumanByWorkspace.delete(selectedWsId);
+              lastClassifiedText.delete(selectedWsId);
+              if (autopilotEnabled) evaluateAutopilot();
+            }}
+            needsPlanApproval={(() => {
+              if (!selectedWsId) return false;
+              // Autopilot will auto-approve on next tick — hide the banner so
+              // the user isn't prompted for something the loop already owns.
+              if (autopilotEnabled && (repoSettings?.autopilot_auto_approve_plans ?? true)) return false;
+              const ws = workspaces.find(w => w.id === selectedWsId);
+              if (!ws || ws.status !== "waiting") return false;
+              if (needsApprovalByWorkspace.has(selectedWsId)) return true;
+              if (planModeByWorkspace.get(selectedWsId) === true) return true;
+              // Survives app restart: derive from persisted messages
+              return lastAssistantPlanSignal(selectedWsId);
+            })()}
+            onApprovePlan={() => {
+              if (!selectedWsId) return;
+              const wsId = selectedWsId;
+              needsApprovalByWorkspace.delete(wsId);
+              planModeByWorkspace.set(wsId, false);
+              addAutopilotEvent("auto_answer", `User approved plan`, wsId);
+              sendPrompt(wsId, buildApprovePrompt(wsId), "Approving plan").catch((e) => { addToast(String(e)); });
+            }}
+            onAutoAnswer={async () => {
+              if (!selectedWsId) return;
+              const wsId = selectedWsId;
+              const lastText = getLastAssistantText(wsId);
+              if (!lastText) {
+                addToast("No agent message to answer");
+                return;
+              }
+              try {
+                const result = await suggestReplies(lastText);
+                if (result.replies.length === 0) {
+                  addToast("Classifier returned no suggestion — please answer manually");
+                  return;
+                }
+                needsHumanByWorkspace.delete(wsId);
+                lastClassifiedText.delete(wsId);
+                sendPrompt(wsId, result.replies[0], "Auto-answering").catch((e) => { addToast(String(e)); });
+              } catch (e) {
+                addToast(`Auto-answer failed: ${e}`);
+              }
+            }}
+            chatInputLocked={(() => {
+              if (!autopilotEnabled || !selectedWsId) return false;
+              // Allow typing only when human action is genuinely required.
+              if (needsApprovalByWorkspace.has(selectedWsId)) return false;
+              if (planModeByWorkspace.get(selectedWsId) === true) return false;
+              if (needsHumanByWorkspace.has(selectedWsId)) return false;
+              return true;
+            })()}
+            chatInputLockReason="Autopilot is driving this workspace. Disable autopilot or wait for plan approval / question."
           />
         </div>
       </div>
@@ -2664,16 +3544,18 @@
           <KanbanBoard
             bind:this={kanbanRef}
             todos={todoItems}
-            inProgress={inProgressWs}
-            review={reviewWs}
-            done={doneWs}
-            {prStatusMap}
-            {changeCounts}
-            {reviewingWsIds}
+            workspaces={activeWorkspaces}
             {creatingWsId}
             repoId={activeRepo.id}
             repoName={activeRepo.display_name}
             defaultThinkingMode={repoSettings?.default_thinking ?? false}
+            needsApprovalByWorkspace={
+              autopilotEnabled && (repoSettings?.autopilot_auto_approve_plans ?? true)
+                ? new Set<string>()
+                : needsApprovalByWorkspace
+            }
+            needsHumanByWorkspace={needsHumanByWorkspace}
+            needsMergeByWorkspace={needsMergeByWorkspace}
             active={appMode === "plan" && planView === "kanban"}
             onCardClick={handleKanbanCardClick}
             onSpawnAgent={handleSpawnFromTodo}
@@ -2683,7 +3565,8 @@
             onRemoveTodo={handleRemoveTodo}
             onToggleReady={handleToggleReady}
             onRemoveWorkspace={handleRemove}
-            onRemoveAllDone={handleRemoveAllDone}
+            onContinueWorkspace={handleContinueWorkspace}
+            onViewPrd={handleViewPrd}
             onManualCheckout={handleManualCheckout}
             onPrCheckout={handlePrCheckout}
             onComboCheckout={handleComboCheckout}
@@ -2818,9 +3701,157 @@
     display: flex;
     flex-direction: column;
     align-items: center;
+    justify-content: center;
     overflow: hidden;
     padding: 1.5rem 2rem;
-    padding-top: 3rem;
+  }
+
+  .home-center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1.4rem;
+    width: 100%;
+    max-width: 480px;
+  }
+
+  .folders-block {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.4rem;
+    width: 100%;
+  }
+  .folder-row {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    padding: 0.65rem 0.85rem;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .folder-row:hover { border-color: var(--border-light); }
+  .folder-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    flex: 1;
+    min-width: 0;
+  }
+  .folder-name {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .folder-path {
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .folder-remove {
+    background: transparent;
+    border: none;
+    color: var(--text-dim);
+    font-size: 1rem;
+    cursor: pointer;
+    padding: 0.1rem 0.4rem;
+  }
+  .folder-remove:hover { color: #ef4444; }
+  .add-folder-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+    padding: 0.65rem 1rem;
+    background: transparent;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 0.82rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 0.15s, color 0.15s, background 0.15s;
+  }
+  .add-folder-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 5%, transparent);
+  }
+  .add-folder-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .add-folder-hint {
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    text-align: center;
+  }
+  .add-folder-hint code {
+    font-family: var(--font-mono);
+    background: var(--bg-card);
+    padding: 0.05rem 0.35rem;
+    border-radius: 4px;
+  }
+
+  .status-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.55rem;
+    font-size: 0.72rem;
+    padding: 0.5rem 0.75rem;
+    border-top: 1px solid var(--border);
+    width: 100%;
+    justify-content: center;
+  }
+  .status-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-family: var(--font-mono);
+  }
+  .status-item.status-ok { color: #10b981; }
+  .status-item.status-bad { color: #ef4444; }
+  .status-mark { font-weight: 700; }
+  .status-action {
+    background: transparent;
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    border-radius: 4px;
+    padding: 0.15rem 0.5rem;
+    font-size: 0.7rem;
+    cursor: pointer;
+  }
+  .status-action:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .status-recheck {
+    margin-left: auto;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    border-radius: 4px;
+    padding: 0.15rem 0.5rem;
+    font-size: 0.7rem;
+    cursor: pointer;
+  }
+  .status-recheck:hover { color: var(--text-primary); }
+  .status-auth {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    color: var(--text-secondary);
+  }
+  .status-auth .device-code {
+    font-family: var(--font-mono);
+    background: var(--bg-card);
+    padding: 0.05rem 0.35rem;
+    border-radius: 4px;
   }
 
   .home-content {
@@ -2879,6 +3910,56 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
+
+  /* ── Required tools ────────────────────────────── */
+  .tools-section-missing {
+    background: color-mix(in srgb, #ef4444 8%, transparent);
+    border: 1px solid color-mix(in srgb, #ef4444 25%, transparent);
+    border-radius: 6px;
+    padding: 0.5rem 0.7rem;
+  }
+  .tools-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    font-size: 0.75rem;
+  }
+  .tools-label {
+    font-weight: 600;
+    color: #ef4444;
+    margin-right: 0.2rem;
+  }
+  .tool-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.15rem 0.5rem;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    color: var(--text-primary);
+    cursor: help;
+  }
+  .tool-pill .tool-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #ef4444;
+  }
+  .tools-recheck {
+    margin-left: auto;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    border-radius: 4px;
+    padding: 0.15rem 0.5rem;
+    font-size: 0.7rem;
+    cursor: pointer;
+  }
+  .tools-recheck:hover { color: var(--text-primary); }
 
   /* ── GitHub profiles ───────────────────────────── */
 
@@ -3209,6 +4290,32 @@
     text-align: center;
     color: var(--text-dim);
     font-size: 0.82rem;
+  }
+
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 2rem 1rem 1rem;
+    text-align: center;
+  }
+  .empty-state p {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+  }
+  .empty-hint {
+    font-size: 0.72rem;
+    color: var(--text-dim);
+    max-width: 420px;
+    line-height: 1.45;
+  }
+  .empty-hint code {
+    font-family: var(--font-mono);
+    background: var(--bg-card);
+    padding: 0.05rem 0.35rem;
+    border-radius: 4px;
   }
 
   .open-repo-btn {

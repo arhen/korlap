@@ -40,7 +40,8 @@
     system_prompt: "",
     lsp_servers: {},
     mcp_servers: {},
-    agent_provider: "claude",
+    autopilot_auto_approve_plans: true,
+    autopilot_auto_merge: false,
   });
 
   function addRunScript() {
@@ -851,6 +852,39 @@
               onclick={() => { settings.default_plan = !settings.default_plan; scheduleAutosave(); }}
               role="switch"
               aria-checked={settings.default_plan}
+            >
+              <span class="toggle-knob"></span>
+            </button>
+          </label>
+        </div>
+      </div>
+
+      <div class="setting-block">
+        <div class="setting-meta">
+          <span class="setting-name">Autopilot</span>
+          <span class="setting-desc">How autopilot handles approval gates and merges for this repo.</span>
+        </div>
+        <div class="toggle-group">
+          <label class="toggle-row">
+            <span class="toggle-label">Auto-approve plans</span>
+            <button
+              class="toggle-switch"
+              class:on={settings.autopilot_auto_approve_plans}
+              onclick={() => { settings.autopilot_auto_approve_plans = !settings.autopilot_auto_approve_plans; scheduleAutosave(); }}
+              role="switch"
+              aria-checked={settings.autopilot_auto_approve_plans}
+            >
+              <span class="toggle-knob"></span>
+            </button>
+          </label>
+          <label class="toggle-row">
+            <span class="toggle-label">Auto-merge approved PRs</span>
+            <button
+              class="toggle-switch"
+              class:on={settings.autopilot_auto_merge}
+              onclick={() => { settings.autopilot_auto_merge = !settings.autopilot_auto_merge; scheduleAutosave(); }}
+              role="switch"
+              aria-checked={settings.autopilot_auto_merge}
             >
               <span class="toggle-knob"></span>
             </button>

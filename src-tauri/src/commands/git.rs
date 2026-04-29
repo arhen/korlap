@@ -104,6 +104,11 @@ pub async fn get_changed_files(
     };
 
     tauri::async_runtime::spawn_blocking(move || {
+        // Skip git operations for non-git workflow folders
+        if !worktree_path.join(".git").exists() {
+            return Ok(Vec::new());
+        }
+
         // Compare against origin/<base> since workspaces branch from the remote tip.
         // Using the local base branch would show phantom diffs when local is behind remote.
         let remote_base = format!("origin/{}", base_branch);
@@ -200,6 +205,11 @@ pub async fn get_diff(
     };
 
     tauri::async_runtime::spawn_blocking(move || {
+        // Skip git operations for non-git workflow folders
+        if !worktree_path.join(".git").exists() {
+            return Ok(String::new());
+        }
+
         // Compare against origin/<base> since workspaces branch from the remote tip.
         let remote_base = format!("origin/{}", base_branch);
         let merge_base = git_cmd()

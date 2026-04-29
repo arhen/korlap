@@ -1,6 +1,6 @@
 use crate::git_provider::{
-    CliStatus, CreateRepoOptions, GitServiceProvider, PrDetail, PrEntry, PrStatus,
-    RepoEntry, ServiceProfile, SharedProviderRegistry,
+    CliStatus, CreateRepoOptions, GitServiceProvider, PrDetail, PrEntry, PrReviewActivity,
+    PrStatus, RepoEntry, ServiceProfile, SharedProviderRegistry,
 };
 use crate::state::AppState;
 use std::sync::{Arc, Mutex};
@@ -82,6 +82,7 @@ pub(super) fn clone_and_register(
     token: &Option<String>,
     provider: &dyn GitServiceProvider,
     state: Arc<Mutex<AppState>>,
+    app: tauri::AppHandle,
 ) -> Result<super::repo::RepoDetail, String> {
     let dest = if let Some(p) = dest_path {
         std::path::PathBuf::from(p)
@@ -92,7 +93,7 @@ pub(super) fn clone_and_register(
 
     if dest.exists() {
         if dest.join(".git").exists() {
-            return super::repo::register_repo(dest, Some(profile.to_string()), state);
+            return super::repo::register_repo(dest, Some(profile.to_string()), state, app.clone());
         }
         return Err(format!(
             "Destination already exists: {}",
@@ -179,7 +180,7 @@ pub(super) fn clone_and_register(
         }
     }
 
-    super::repo::register_repo(dest, Some(profile.to_string()), state)
+    super::repo::register_repo(dest, Some(profile.to_string()), state, app)
 }
 
 #[tauri::command]
@@ -190,9 +191,11 @@ pub async fn clone_repo(
     profile: String,
     state: State<'_, Arc<Mutex<AppState>>>,
     providers: State<'_, SharedProviderRegistry>,
+    app: tauri::AppHandle,
 ) -> Result<super::repo::RepoDetail, String> {
     let state = state.inner().clone();
     let providers = providers.inner().clone();
+    let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let provider = providers.github();
         let token = provider.resolve_token(&Some(profile.clone()));
@@ -204,6 +207,7 @@ pub async fn clone_repo(
             &token,
             provider,
             state,
+            app_clone,
         )
     })
     .await
@@ -218,9 +222,11 @@ pub async fn create_gh_repo(
     profile: String,
     state: State<'_, Arc<Mutex<AppState>>>,
     providers: State<'_, SharedProviderRegistry>,
+    app: tauri::AppHandle,
 ) -> Result<super::repo::RepoDetail, String> {
     let state = state.inner().clone();
     let providers = providers.inner().clone();
+    let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let provider = providers.github();
         let token = provider.resolve_token(&Some(profile.clone()));
@@ -233,6 +239,7 @@ pub async fn create_gh_repo(
             &token,
             provider,
             state,
+            app_clone,
         )
     })
     .await
@@ -266,7 +273,7 @@ pub async fn get_pr_status(
     state: State<'_, Arc<Mutex<AppState>>>,
     providers: State<'_, SharedProviderRegistry>,
 ) -> Result<PrStatus, String> {
-    let (worktree_path, fallback_branch, gh_profile, repo_path) = {
+    let (worktree_path, fallback_branch, gh_profile, repo_path, feature_slug, jj_workspace_path) = {
         let st = state.lock().map_err(|e| e.to_string())?;
         let ws = st
             .workspaces
@@ -278,20 +285,67 @@ pub async fn get_pr_status(
             ws.branch.clone(),
             repo.gh_profile.clone(),
             repo.path.clone(),
+            ws.feature_slug.clone(),
+            ws.jj_workspace_path.clone(),
         )
     };
 
+    // Multi-service workflow: PRs may live on sub-repos (e.g. frnd-web), not the
+    // top-level meta-repo. The agent records each opened PR's URL in
+    // .workflow-state.json under features.<slug>.pr_urls. Prefer that URL over
+    // the meta-repo branch lookup, otherwise we'd report "no PR detected" for
+    // a workspace that already has open PRs.
+    let pr_url_override: Option<String> = (|| {
+        let dir = jj_workspace_path.as_ref().unwrap_or(&worktree_path);
+        let v = AppState::read_workflow_state(dir).ok()?;
+        let pr_urls = v
+            .get("features")?
+            .get(&feature_slug)?
+            .get("pr_urls")?
+            .as_object()?;
+        for val in pr_urls.values() {
+            if let Some(url) = val.as_str() {
+                if !url.is_empty() {
+                    return Some(url.to_string());
+                }
+            }
+        }
+        None
+    })();
+
     let providers = providers.inner().clone();
 
-    // Use actual git branch -- metadata may be stale after a rename failure
-    let branch = std::process::Command::new("git")
-        .args(["branch", "--show-current"])
-        .current_dir(&worktree_path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or(fallback_branch);
+    // No PR URL override + no .git in worktree → can't query anything.
+    if pr_url_override.is_none() && !worktree_path.join(".git").exists() {
+        return Ok(PrStatus {
+            state: "none".to_string(),
+            url: String::new(),
+            number: 0,
+            title: String::new(),
+            checks: "none".to_string(),
+            mergeable: "unknown".to_string(),
+            additions: 0,
+            deletions: 0,
+            ahead_by: 0,
+            review_decision: String::new(),
+        });
+    }
+
+    // `gh pr view` accepts either a branch, PR number, or URL. When the
+    // workflow records a PR URL (multi-service repo case), pass that. Else
+    // fall back to current git branch in the meta-repo worktree.
+    let branch = if let Some(url) = pr_url_override {
+        url
+    } else {
+        std::process::Command::new("git")
+            .args(["branch", "--show-current"])
+            .current_dir(&worktree_path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or(fallback_branch)
+    };
 
     // Run in a blocking thread so it doesn't hold up the IPC queue
     tauri::async_runtime::spawn_blocking(move || {
@@ -420,6 +474,34 @@ pub async fn get_pr_detail(
             .extract_repo_id(&repo_path)
             .ok_or("Could not determine owner/repo from remote URL")?;
         provider.get_pr_detail(&repo_path, &nwo, pr_number, &token)
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn get_pr_review_activity(
+    repo_id: String,
+    pr_number: i64,
+    since_iso: String,
+    state: State<'_, Arc<Mutex<AppState>>>,
+    providers: State<'_, SharedProviderRegistry>,
+) -> Result<PrReviewActivity, String> {
+    let (repo_path, gh_profile) = {
+        let st = state.lock().map_err(|e| e.to_string())?;
+        let repo = st.repos.get(&repo_id).ok_or("Repo not found")?;
+        (repo.path.clone(), repo.gh_profile.clone())
+    };
+
+    let providers = providers.inner().clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let provider = providers.for_repo(&repo_path);
+        let token = provider.resolve_token(&gh_profile);
+        let nwo = provider
+            .extract_repo_id(&repo_path)
+            .ok_or("Could not determine owner/repo from remote URL")?;
+        provider.get_pr_review_activity(&repo_path, &nwo, pr_number, &since_iso, &token)
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?

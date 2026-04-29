@@ -1,16 +1,16 @@
 <script lang="ts">
   import { messagesByWorkspace, sendingByWorkspace, tokensByWorkspace, type Message } from "$lib/stores/messages.svelte";
   import { searchWorkspaceFiles, suggestReplies, getCachedModels, getModelLabel, type FileSearchResult, type ProviderInfo } from "$lib/ipc";
-  import { Lightbulb, BookOpen, Play, ArrowUp, Square, Loader2, Timer, Settings, Pencil, ChevronDown, RefreshCw } from "lucide-svelte";
+  import { Lightbulb, BookOpen, Play, ArrowUp, Square, Loader2, Timer, Settings, Pencil, ChevronDown } from "lucide-svelte";
   import { renderMarkdown, renderUserMarkdown } from "$lib/markdown";
   import { externalLinks, copyCodeBlocks, tooltip } from "$lib/actions";
   import MentionInput, { type Mention, type MentionInputValue, type MentionInputApi } from "./MentionInput.svelte";
   import MentionAutocomplete, { type MentionAutocompleteApi } from "./MentionAutocomplete.svelte";
-  import VirtualScroller from "./VirtualScroller.svelte";
   import AskUserQuestion from "./AskUserQuestion.svelte";
   import EditDiffBlock from "./EditDiffBlock.svelte";
   import TodoListBlock from "./TodoListBlock.svelte";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import { tick } from "svelte";
   import {
     toolIcons,
     buildVisualBlocks,
@@ -44,34 +44,11 @@
     onExecutePlan?: () => void;
     onMentionClick?: (path: string) => void;
     onReady?: (api: ChatPanelApi) => void;
-    onProviderSwitch?: (provider: import("$lib/ipc").AgentProvider) => void;
+    inputLocked?: boolean;
+    inputLockReason?: string;
   }
 
-  let { workspaceId, creating = false, planMode = false, thinkingMode = false, model = "", queue = [], contextWarning = false, providerInfo = null, onSend, onSendImmediate, onStop, onSendNow, onRemoveFromQueue, onPlanModeChange, onThinkingModeChange, onModelChange, onExecutePlan, onMentionClick, onReady, onProviderSwitch }: Props = $props();
-
-  let showProviderConfirm = $state(false);
-  let pendingProvider = $state<import("$lib/ipc").AgentProvider | null>(null);
-
-  function handleProviderToggle() {
-    if (sending) return;
-    const current = providerInfo?.provider ?? "claude";
-    const next = current === "claude" ? "codex" : "claude";
-    pendingProvider = next;
-    showProviderConfirm = true;
-  }
-
-  function confirmProviderSwitch() {
-    if (pendingProvider && onProviderSwitch) {
-      onProviderSwitch(pendingProvider);
-    }
-    showProviderConfirm = false;
-    pendingProvider = null;
-  }
-
-  function cancelProviderSwitch() {
-    showProviderConfirm = false;
-    pendingProvider = null;
-  }
+  let { workspaceId, creating = false, planMode = false, thinkingMode = false, model = "", queue = [], contextWarning = false, providerInfo = null, onSend, onSendImmediate, onStop, onSendNow, onRemoveFromQueue, onPlanModeChange, onThinkingModeChange, onModelChange, onExecutePlan, onMentionClick, onReady, inputLocked = false, inputLockReason = "" }: Props = $props();
 
   let messagesMap = $derived(messagesByWorkspace.get(workspaceId));
   let messages = $derived(messagesMap ? [...messagesMap.values()] : []);
@@ -164,6 +141,7 @@
 
   // Track which tool groups are expanded (collapsed by default)
   const expandedGroups = new SvelteSet<string>();
+  let flowScrollerEl: HTMLDivElement | undefined = $state();
 
   function toggleGroup(key: string) {
     if (expandedGroups.has(key)) {
@@ -172,6 +150,22 @@
       expandedGroups.add(key);
     }
   }
+
+  function handleFlowScroll() {
+    if (!flowScrollerEl) return;
+    const atBottom =
+      flowScrollerEl.scrollHeight - flowScrollerEl.scrollTop - flowScrollerEl.clientHeight < 50;
+    userScrolledUp = !atBottom;
+  }
+
+  // Auto-scroll to bottom on new messages unless user scrolled up.
+  $effect(() => {
+    void messages.length;
+    if (userScrolledUp || !flowScrollerEl) return;
+    tick().then(() => {
+      if (flowScrollerEl) flowScrollerEl.scrollTop = flowScrollerEl.scrollHeight;
+    });
+  });
 
   // Track which thinking blocks are expanded (collapsed by default).
   // Needed because VirtualScroller destroys/recreates DOM elements on scroll,
@@ -280,9 +274,9 @@
 
     // Always fire AI call — swaps in smarter suggestions when ready
     const requestId = ++suggestionRequestId;
-    suggestReplies(lastText).then((replies) => {
-      if (requestId === suggestionRequestId && replies.length > 0) {
-        suggestedReplies = replies;
+    suggestReplies(lastText).then((result) => {
+      if (requestId === suggestionRequestId && result.replies.length > 0) {
+        suggestedReplies = result.replies;
       }
     }).catch(() => {});
   }
@@ -298,11 +292,6 @@
   }
 
   // Footer items (file pills, plan actions, suggestions, thinking) rendered
-  // as a single extra item at the end of the virtual list so they scroll naturally.
-  let hasFooter = $derived(
-    (recentFiles.length > 0 && !sending) || showExecutePlan || sending || suggestedReplies.length > 0 || totalTokens > 0,
-  );
-  let virtualCount = $derived(visualBlocks.length + (hasFooter ? 1 : 0));
 
   function handleMentionSubmit(value: MentionInputValue) {
     if (creating) return;
@@ -419,19 +408,14 @@
       </div>
     </div>
   {:else}
-    <VirtualScroller
-      count={virtualCount}
-      estimatedHeight={60}
-      gap={10}
-      overscan={5}
-      stickToBottom={!userScrolledUp}
-      onscrolledUp={(v) => { userScrolledUp = v; }}
+    <div
+      class="flow-scroller"
+      bind:this={flowScrollerEl}
+      onscroll={handleFlowScroll}
     >
-      {#snippet children(index)}
-        {#if index < visualBlocks.length}
-          {@const block = visualBlocks[index]}
-          {@const bi = index}
-          <div class="virtual-block">
+      {#each visualBlocks as block, index (block.key)}
+        {@const bi = index}
+        <div class="virtual-block">
             {#if block.kind === "action"}
               <div class="action-msg">
                 <span class="action-indicator">{block.msg.actionLabel ?? "Action"}</span>
@@ -575,72 +559,70 @@
               </div>
             {/if}
           </div>
-        {:else}
-          <!-- Footer: file pills + plan actions + thinking indicator -->
-          <div class="virtual-block virtual-footer">
-            {#if recentFiles.length > 0 && !sending}
-              <div class="file-pills-row">
-                {#each recentFiles as file (file)}
-                  <span class="file-pill">
-                    <span class="file-pill-icon">∞</span>
-                    {file}
-                  </span>
-                {/each}
-              </div>
-            {/if}
-            {#if showExecutePlan}
-              <div class="plan-actions-row">
-                <button
-                  type="button"
-                  class="plan-action-btn execute"
-                  onclick={() => onExecutePlan?.()}
-                >
-                  <Play size={14} strokeWidth={2} />
-                  Execute plan
-                </button>
-                <button
-                  type="button"
-                  class="plan-action-btn revise"
-                  onclick={() => { planActionsHiddenAt = messages.length; mentionInputApi?.focus(); }}
-                >
-                  <Pencil size={14} strokeWidth={2} />
-                  Revise
-                </button>
-              </div>
-            {/if}
-            {#if suggestedReplies.length > 0 && !sending}
-              <div class="suggested-replies">
-                {#each suggestedReplies as reply, i (i)}
-                  <button
-                    type="button"
-                    class="suggestion-pill"
-                    onclick={() => sendSuggestion(reply)}
-                  >{reply}</button>
-                {/each}
-              </div>
-            {/if}
-            {#if sending}
-              <div class="assistant-msg">
-                <div class="thinking">
-                  <Timer size={13} strokeWidth={2} />
-                  <span class="thinking-timer">{thinkingElapsed}s</span>
-                  {#if totalTokens > 0}
-                    <span class="token-separator">·</span>
-                    <span class="token-count">{formatTokens(totalTokens)} tokens</span>
-                  {/if}
-                </div>
-              </div>
-            {:else if totalTokens > 0}
-              <div class="assistant-msg">
-                <div class="thinking token-summary">
-                  <span class="token-count">{formatTokens(totalTokens)} tokens</span>
-                </div>
-              </div>
-            {/if}
+      {/each}
+      <!-- Footer: file pills + plan actions + thinking indicator -->
+      <div class="virtual-block virtual-footer">
+        {#if recentFiles.length > 0 && !sending}
+          <div class="file-pills-row">
+            {#each recentFiles as file (file)}
+              <span class="file-pill">
+                <span class="file-pill-icon">∞</span>
+                {file}
+              </span>
+            {/each}
           </div>
         {/if}
-      {/snippet}
-    </VirtualScroller>
+        {#if showExecutePlan}
+          <div class="plan-actions-row">
+            <button
+              type="button"
+              class="plan-action-btn execute"
+              onclick={() => onExecutePlan?.()}
+            >
+              <Play size={14} strokeWidth={2} />
+              Execute plan
+            </button>
+            <button
+              type="button"
+              class="plan-action-btn revise"
+              onclick={() => { planActionsHiddenAt = messages.length; mentionInputApi?.focus(); }}
+            >
+              <Pencil size={14} strokeWidth={2} />
+              Revise
+            </button>
+          </div>
+        {/if}
+        {#if suggestedReplies.length > 0 && !sending}
+          <div class="suggested-replies">
+            {#each suggestedReplies as reply, i (i)}
+              <button
+                type="button"
+                class="suggestion-pill"
+                onclick={() => sendSuggestion(reply)}
+              >{reply}</button>
+            {/each}
+          </div>
+        {/if}
+        {#if sending}
+          <div class="assistant-msg">
+            <div class="thinking">
+              <Timer size={13} strokeWidth={2} />
+              <span class="thinking-timer">{thinkingElapsed}s</span>
+              {#if totalTokens > 0}
+                <span class="token-separator">·</span>
+                <span class="token-count">{formatTokens(totalTokens)} tokens</span>
+              {/if}
+            </div>
+          </div>
+        {:else if totalTokens > 0}
+          <div class="assistant-msg">
+            <div class="thinking token-summary">
+              <span class="token-count">{formatTokens(totalTokens)} tokens</span>
+            </div>
+          </div>
+        {/if}
+      </div>
+    </div>
   {/if}
 
   {#if queue.length > 0}
@@ -706,8 +688,8 @@
       </div>
     {/if}
     <MentionInput
-      placeholder={planMode ? "Describe what to analyze…" : "Ask to make changes, @mention files"}
-      disabled={creating}
+      placeholder={inputLocked ? (inputLockReason || "Autopilot is driving this workspace") : (planMode ? "Describe what to analyze…" : "Ask to make changes, @mention files")}
+      disabled={creating || inputLocked}
       onSubmit={handleMentionSubmit}
       onQueryChange={handleQueryChange}
       onPaste={handlePaste}
@@ -748,27 +730,15 @@
           {modelLabel}
           <ChevronDown size={11} strokeWidth={2} />
         </button>
-        {#if onProviderSwitch}
-        <button
-          type="button"
-          class="mode-pill provider-pill"
-          onclick={handleProviderToggle}
-          disabled={sending}
-          use:tooltip={{ text: `Switch provider (currently ${providerInfo?.provider ?? "claude"})` }}
-        >
-          <RefreshCw size={11} strokeWidth={2} />
-          {(providerInfo?.provider ?? "claude").charAt(0).toUpperCase() + (providerInfo?.provider ?? "claude").slice(1)}
-        </button>
-        {/if}
       </div>
       {#if sending}
         <button type="button" class="stop-btn" onclick={onStop} use:tooltip={{ text: "Stop", shortcut: "Esc" }}>
           <Square size={14} strokeWidth={2.5} />
         </button>
       {:else}
-        <button type="button" class="send-btn" disabled={creating}
+        <button type="button" class="send-btn" disabled={creating || inputLocked}
           onclick={() => mentionInputApi?.submit()}
-          use:tooltip={{ text: "Send", shortcut: "⏎" }}
+          use:tooltip={{ text: inputLocked ? (inputLockReason || "Autopilot is driving this workspace") : "Send", shortcut: inputLocked ? undefined : "⏎" }}
         >
           <ArrowUp size={16} strokeWidth={2.5} />
         </button>
@@ -807,28 +777,6 @@
   </div>
 {/if}
 
-{#if showProviderConfirm}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="provider-confirm-backdrop" onclick={cancelProviderSwitch}>
-    <div class="provider-confirm-dialog" onclick={(e) => e.stopPropagation()}>
-      <h3>Switch to {pendingProvider === "codex" ? "Codex" : "Claude"}?</h3>
-      <div class="provider-confirm-warning">This CANNOT be undone cleanly. You will lose:</div>
-      <ul class="provider-confirm-list">
-        <li><strong>SESSION CONTEXT</strong> — The new provider starts blind. It has zero knowledge of what was discussed, decided, or attempted. A conversation summary is injected but it's lossy.</li>
-        <li><strong>RESUME CAPABILITY</strong> — The current session is abandoned. You cannot resume it. If you switch back, it starts a brand new session.</li>
-        <li><strong>TOOL CONTINUITY</strong> — In-progress work (uncommitted edits, partial refactors) may confuse the new provider. It sees files on disk but has no memory of why they're in that state.</li>
-        <li><strong>ONE-SHOT FEATURES</strong> — Commit message generation and reply suggestions stay on Claude regardless.</li>
-      </ul>
-      <div class="provider-confirm-note">Previous messages will remain visible but the new provider cannot reference them natively.</div>
-      <div class="provider-confirm-actions">
-        <button class="provider-confirm-cancel" onclick={cancelProviderSwitch}>Cancel</button>
-        <button class="provider-confirm-switch" onclick={confirmProviderSwitch}>Switch anyway</button>
-      </div>
-    </div>
-  </div>
-{/if}
-
 <style>
   .chat-panel {
     flex: 1;
@@ -844,6 +792,16 @@
     display: flex;
     flex-direction: column;
     gap: 0.6rem;
+  }
+
+  .flow-scroller {
+    flex: 1;
+    overflow-y: auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 0.5rem 0 0.5rem;
   }
 
   .virtual-block {
@@ -1524,7 +1482,7 @@
   .input-form {
     display: flex;
     flex-direction: column;
-    margin: 0 0.75rem 0.6rem;
+    margin: 0.75rem 0.75rem 0.6rem;
     border: 1px solid var(--border-light);
     border-radius: 10px;
     background: var(--bg-card);
@@ -1787,92 +1745,5 @@
     border-radius: 6px;
     margin: 0 0.5rem 0.35rem;
     text-align: center;
-  }
-
-  .provider-pill {
-    font-size: 10px;
-    opacity: 0.7;
-  }
-
-  .provider-confirm-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 200;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .provider-confirm-dialog {
-    background: var(--bg-primary);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 1.5rem;
-    max-width: 480px;
-    width: 90%;
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.3);
-  }
-
-  .provider-confirm-dialog h3 {
-    margin: 0 0 0.75rem;
-    font-size: 16px;
-    color: var(--text-primary);
-  }
-
-  .provider-confirm-warning {
-    color: var(--warning, #f59e0b);
-    font-weight: 600;
-    font-size: 13px;
-    margin-bottom: 0.5rem;
-  }
-
-  .provider-confirm-list {
-    margin: 0 0 0.75rem;
-    padding-left: 1.25rem;
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.5;
-  }
-
-  .provider-confirm-list li {
-    margin-bottom: 0.5rem;
-  }
-
-  .provider-confirm-list strong {
-    color: var(--text-primary);
-  }
-
-  .provider-confirm-note {
-    font-size: 11px;
-    color: var(--text-tertiary);
-    margin-bottom: 1rem;
-  }
-
-  .provider-confirm-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 0.5rem;
-  }
-
-  .provider-confirm-cancel {
-    padding: 6px 16px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--bg-secondary);
-    color: var(--text-primary);
-    font-size: 13px;
-    cursor: pointer;
-  }
-
-  .provider-confirm-switch {
-    padding: 6px 16px;
-    border-radius: 6px;
-    border: none;
-    background: var(--warning, #f59e0b);
-    color: #000;
-    font-weight: 600;
-    font-size: 13px;
-    cursor: pointer;
   }
 </style>

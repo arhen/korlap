@@ -6,15 +6,16 @@
     count: number;
     accent?: boolean;
     dimmed?: boolean;
+    sticky?: boolean;
     children: Snippet;
     footer?: Snippet;
     headerAction?: Snippet;
   }
 
-  let { title, count, accent = false, dimmed = false, children, footer, headerAction }: Props = $props();
+  let { title, count, accent = false, dimmed = false, sticky = false, children, footer, headerAction }: Props = $props();
 </script>
 
-<div class="column" class:dimmed>
+<div class="column" class:dimmed class:sticky>
   <div class="column-header">
     <span class="column-title">{title}</span>
     <span class="column-count" class:accent>{count}</span>
@@ -35,14 +36,21 @@
 
 <style>
   .column {
-    flex: 1;
-    min-width: 0;
+    flex: 0 0 280px;
     display: flex;
     flex-direction: column;
     background: var(--bg-sidebar);
     border-radius: 8px;
     border: 1px solid var(--border);
     overflow: hidden;
+  }
+
+  .column.sticky {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: var(--bg-sidebar);
+    box-shadow: 2px 0 8px rgba(0, 0, 0, 0.15);
   }
 
   .column.dimmed {

@@ -1,12 +1,12 @@
 <script lang="ts">
   import { type PastedImage } from "$lib/chat-utils";
   import { convertFileSrc } from "@tauri-apps/api/core";
-  import { X, TextSearch, Lightbulb, BookOpen, ChevronDown } from "lucide-svelte";
+  import { X, TextSearch, Lightbulb, ChevronDown, Bug, Wrench, FileText } from "lucide-svelte";
   import { tooltip } from "$lib/actions";
   import MentionInput, { type Mention, type MentionInputValue, type MentionInputApi } from "$lib/components/chat/MentionInput.svelte";
   import MentionAutocomplete, { type MentionAutocompleteApi, type FileSearchResult } from "$lib/components/chat/MentionAutocomplete.svelte";
   import SearchModal from "../SearchModal.svelte";
-  import { searchRepoFiles, getCachedModels, getModelLabel, type ProviderInfo, type AgentProvider } from "$lib/ipc";
+  import { searchRepoFiles, getCachedModels, getModelLabel, type ProviderInfo, type TaskType } from "$lib/ipc";
 
   export interface TaskData {
     title: string;
@@ -17,7 +17,10 @@
     planMode: boolean;
     thinkingMode: boolean;
     model: string;
-    provider?: AgentProvider;
+    // Workflow fields
+    taskType?: TaskType;
+    skipWireframe?: boolean;
+    prdUrl?: string;
   }
 
   interface Props {
@@ -29,12 +32,13 @@
     initialPlanMode?: boolean;
     initialThinkingMode?: boolean;
     initialModel?: string;
-    initialProvider?: AgentProvider;
     providerInfo?: ProviderInfo | null;
     submitLabel?: string;
     onSubmit: (data: TaskData) => void;
     onSubmitAndStart?: (data: TaskData) => void;
     onCancel: () => void;
+    // Workflow mode: show task_type, skip_wireframe, prd_url fields
+    workflowMode?: boolean;
   }
 
   let {
@@ -46,12 +50,12 @@
     initialPlanMode = false,
     initialThinkingMode = false,
     initialModel = "",
-    initialProvider,
     providerInfo = null,
     submitLabel = "Add",
     onSubmit,
     onSubmitAndStart,
     onCancel,
+    workflowMode = false,
   }: Props = $props();
 
   let title = $state(initialTitle);
@@ -61,13 +65,13 @@
   let planMode = $state(initialPlanMode);
   let thinkingMode = $state(initialThinkingMode);
   let model = $state(initialModel);
-  let provider = $state<AgentProvider>(initialProvider ?? providerInfo?.provider ?? "claude");
   let showModelDropdown = $state(false);
-  let showProviderDropdown = $state(false);
-  let effectiveModels = $derived(
-    provider === (providerInfo?.provider ?? "claude") ? (providerInfo?.models ?? getCachedModels()) : getCachedModels()
-  );
+  let effectiveModels = $derived(providerInfo?.models ?? getCachedModels());
   let titleRef: HTMLInputElement | undefined = $state();
+  // Workflow fields
+  let taskType = $state<TaskType>("feature");
+  let skipWireframe = $state(false);
+  let prdUrl = $state("");
 
   // Mention input + autocomplete state
   let mentionInputApi: MentionInputApi | undefined = $state();
@@ -121,7 +125,9 @@
       planMode,
       thinkingMode,
       model,
-      provider,
+      taskType: workflowMode ? taskType : undefined,
+      skipWireframe: workflowMode ? skipWireframe : undefined,
+      prdUrl: workflowMode && prdUrl.trim() ? prdUrl.trim() : undefined,
     };
   }
 
@@ -344,6 +350,36 @@
       onpaste={handleTitlePaste}
       placeholder="Task title"
     />
+
+    {#if workflowMode}
+      <div class="workflow-fields">
+        <div class="workflow-row">
+          <span class="workflow-label">Type</span>
+          <div class="task-type-selector">
+            <button type="button" class="type-btn" class:active={taskType === "feature"} onclick={() => { taskType = "feature"; }}>
+              <FileText size={12} /> Feature
+            </button>
+            <button type="button" class="type-btn" class:active={taskType === "bug"} onclick={() => { taskType = "bug"; }}>
+              <Bug size={12} /> Bug
+            </button>
+            <button type="button" class="type-btn" class:active={taskType === "improvement"} onclick={() => { taskType = "improvement"; }}>
+              <Wrench size={12} /> Improvement
+            </button>
+          </div>
+        </div>
+        {#if taskType === "feature"}
+          <div class="workflow-row">
+            <span class="workflow-label">PRD URL</span>
+            <input
+              class="workflow-input"
+              bind:value={prdUrl}
+              placeholder="https://lark.app/doc/..."
+            />
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="desc-wrapper" bind:this={descWrapperEl} onkeydown={handleDescKeydown}>
       <MentionInput
@@ -388,7 +424,6 @@
     <div class="dialog-footer">
       <div class="footer-row">
       <div class="footer-left">
-        {#if provider !== "codex"}
         <button
           type="button"
           class="mode-pill"
@@ -398,17 +433,6 @@
         >
           <Lightbulb size={13} strokeWidth={2} />
           Thinking
-        </button>
-        {/if}
-        <button
-          type="button"
-          class="mode-pill"
-          class:active={planMode}
-          onclick={() => { planMode = !planMode; }}
-          use:tooltip={{ text: "Plan mode" }}
-        >
-          <BookOpen size={13} strokeWidth={2} />
-          Plan
         </button>
         <div class="model-selector">
           <button
@@ -430,32 +454,6 @@
                   class="model-option"
                   class:selected={model === opt.value}
                   onclick={() => selectModel(opt.value)}
-                >
-                  {opt.label}
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
-        <div class="model-selector">
-          <button
-            type="button"
-            class="mode-pill"
-            onclick={(e) => { e.stopPropagation(); showProviderDropdown = !showProviderDropdown; }}
-            use:tooltip={{ text: "Agent provider" }}
-          >
-            {provider === "codex" ? "Codex" : "Claude"}
-            <ChevronDown size={11} strokeWidth={2} />
-          </button>
-          {#if showProviderDropdown}
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <div class="model-dropdown" onclick={(e) => e.stopPropagation()}>
-              {#each [{ value: "claude", label: "Claude" }, { value: "codex", label: "Codex" }] as opt (opt.value)}
-                <button
-                  class="model-option"
-                  class:selected={provider === opt.value}
-                  onclick={() => { provider = opt.value as AgentProvider; model = ""; showProviderDropdown = false; }}
                 >
                   {opt.label}
                 </button>
@@ -552,6 +550,122 @@
   .task-title:focus {
     background: var(--input-inset-focus);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+
+  .workflow-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.5rem 0;
+  }
+
+  .workflow-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .workflow-label {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-dim);
+    min-width: 60px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .task-type-selector {
+    display: flex;
+    gap: 0.3rem;
+  }
+
+  .type-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.25rem 0.55rem;
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-dim);
+    font-family: inherit;
+    font-size: 0.7rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+
+  .type-btn:hover {
+    background: var(--border);
+    color: var(--text-secondary);
+  }
+
+  .type-btn.active {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    color: var(--accent);
+  }
+
+  .workflow-input {
+    flex: 1;
+    padding: 0.3rem 0.5rem;
+    background: var(--input-inset-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 0.78rem;
+    outline: none;
+  }
+
+  .workflow-input:focus {
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+
+  .workflow-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    cursor: pointer;
+  }
+
+  .workflow-toggle input[type="checkbox"] {
+    display: none;
+  }
+
+  .toggle-track {
+    width: 32px;
+    height: 18px;
+    background: var(--border);
+    border-radius: 9px;
+    position: relative;
+    transition: background 0.15s;
+  }
+
+  .toggle-track.checked {
+    background: color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+
+  .toggle-knob {
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    background: white;
+    border-radius: 50%;
+    transition: transform 0.15s;
+  }
+
+  .toggle-track.checked .toggle-knob {
+    transform: translateX(14px);
+  }
+
+  .toggle-label {
+    font-size: 0.7rem;
+    color: var(--text-dim);
+    font-weight: 500;
   }
 
   .desc-wrapper {

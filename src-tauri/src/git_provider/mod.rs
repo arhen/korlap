@@ -47,6 +47,35 @@ pub struct PrStatus {
     pub additions: i64,
     pub deletions: i64,
     pub ahead_by: i64,      // commits ahead of remote (unpushed)
+    pub review_decision: String, // "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED", ""
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PrComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub path: Option<String>,
+    pub line: Option<i64>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct PrReview {
+    pub author: String,
+    pub state: String,        // "APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"
+    pub body: String,
+    pub submitted_at: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct PrReviewActivity {
+    pub state: String,                  // "open", "merged", "closed"
+    pub merged_at: Option<String>,
+    pub review_decision: String,
+    pub mergeable: String,
+    pub checks: String,
+    pub new_comments: Vec<PrComment>,
+    pub new_reviews: Vec<PrReview>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -197,6 +226,17 @@ pub trait GitServiceProvider: Send + Sync {
         pr_number: i64,
         token: &Option<String>,
     ) -> Result<PrDetail, String>;
+
+    /// Get PR review activity (comments, reviews, decision) since a timestamp.
+    /// `since_iso` is RFC 3339; pass empty string to get everything.
+    fn get_pr_review_activity(
+        &self,
+        repo_path: &Path,
+        repo_id: &str,
+        pr_number: i64,
+        since_iso: &str,
+        token: &Option<String>,
+    ) -> Result<PrReviewActivity, String>;
 }
 
 // ── Registry ─────────────────────────────────────────────────────────

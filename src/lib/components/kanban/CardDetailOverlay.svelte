@@ -1,39 +1,80 @@
 <script lang="ts">
-  import type { WorkspaceInfo, PrStatus } from "$lib/ipc";
+  import type { WorkspaceInfo, WorkflowPhase } from "$lib/ipc";
+  import { PHASE_LABELS } from "$lib/ipc";
   import { renderMarkdown } from "$lib/markdown";
   import { externalLinks } from "$lib/actions";
-  import { X, ExternalLink, ArrowRight, GitBranch, Clock, GitPullRequest, CheckCircle, AlertTriangle, Circle } from "lucide-svelte";
+  import { X, ArrowRight, GitBranch, Layers, Hash, Activity } from "lucide-svelte";
+
+  const PHASE_ORDER: WorkflowPhase[] = [
+    "brainstorming",
+    "prd_creation",
+    "prd_splitting",
+    "implementation",
+    "pr_submission",
+    "pr_review",
+    "completion",
+  ];
 
   interface Props {
     workspace: WorkspaceInfo;
-    prStatus?: PrStatus;
-    changeCounts?: { additions: number; deletions: number };
-    isReviewing?: boolean;
     isCreating?: boolean;
+    needsApproval?: boolean;
+    needsMerge?: boolean;
+    needsHuman?: string | null;
+    autopilotEnabled?: boolean;
+    prdFilePath?: string | null;
     onGoToWorkspace: () => void;
+    onContinue?: () => void;
+    onViewPrd?: () => void;
     onClose: () => void;
   }
 
   let {
     workspace,
-    prStatus,
-    changeCounts,
-    isReviewing = false,
     isCreating = false,
+    needsApproval = false,
+    needsMerge = false,
+    needsHuman = null,
+    autopilotEnabled = false,
+    prdFilePath = null,
     onGoToWorkspace,
+    onContinue,
+    onViewPrd,
     onClose,
   }: Props = $props();
 
   function statusLabel(): string {
     if (isCreating) return "Creating";
-    if (isReviewing) return "Reviewing";
+    if (needsHuman) return "Needs You";
+    if (needsApproval) return "Need Approval";
+    if (needsMerge) return "Need Merge";
     if (workspace.status === "running") return "Running";
     return "Waiting";
   }
 
+  function phaseStatusLabel(): string {
+    if (needsMerge) return "Need Merge";
+    const ps = (workspace.phase_status ?? "").toLowerCase();
+    if (ps === "completed") return "Completed";
+    if (ps === "inprogress" || ps === "in_progress" || ps === "in-progress") return "In Progress";
+    if (ps === "idle") return "Idle";
+    return "";
+  }
+
+  function phaseStatusTone(): string {
+    if (needsMerge) return "phase-status-need-merge";
+    const ps = (workspace.phase_status ?? "").toLowerCase();
+    if (ps === "completed") return "phase-status-done";
+    if (ps === "idle") return "phase-status-idle";
+    if (ps === "inprogress" || ps === "in_progress" || ps === "in-progress") return "phase-status-progress";
+    return "phase-status-neutral";
+  }
+
   function statusClass(): string {
     if (isCreating) return "creating";
-    if (isReviewing) return "reviewing";
+    if (needsHuman) return "needs-you";
+    if (needsApproval) return "need-approval";
+    if (needsMerge) return "need-merge";
     if (workspace.status === "running") return "running";
     return "waiting";
   }
@@ -42,22 +83,6 @@
     if (workspace.status !== "running") return "";
     const mins = Math.floor((Date.now() - workspace.created_at * 1000) / 60000);
     return mins < 1 ? "<1m" : `${mins}m`;
-  }
-
-  function prStateLabel(): string {
-    if (!prStatus || prStatus.state === "none") return "";
-    if (prStatus.state === "open") return "Open";
-    if (prStatus.state === "merged") return "Merged";
-    if (prStatus.state === "closed") return "Closed";
-    return "";
-  }
-
-  function checksLabel(): string {
-    if (!prStatus || prStatus.checks === "none") return "";
-    if (prStatus.checks === "passing") return "Passing";
-    if (prStatus.checks === "failing") return "Failing";
-    if (prStatus.checks === "pending") return "Pending";
-    return "";
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -77,7 +102,7 @@
       <div class="status-badge {statusClass()}">
         <span class="status-dot"></span>
         {statusLabel()}
-        {#if workspace.status === "running" && !isReviewing}
+        {#if workspace.status === "running"}
           <span class="status-elapsed">{elapsed()}</span>
         {/if}
       </div>
@@ -94,63 +119,82 @@
       {/if}
 
       <div class="detail-rows">
+        <div class="detail-row phase-row">
+          <Layers size={13} />
+          <span class="detail-label">Phase</span>
+          <span class="detail-value phase-badge">{PHASE_LABELS[workspace.phase] ?? workspace.phase}</span>
+          {#if onContinue && workspace.status !== "running" && !isCreating && workspace.phase !== "todo" && workspace.phase !== "completion"}
+            <button
+              class="continue-btn"
+              disabled={autopilotEnabled}
+              onclick={onContinue}
+              title={autopilotEnabled ? "Disabled while autopilot is on" : (needsApproval ? "Approve and continue" : "Continue working on this phase")}
+            >
+              <ArrowRight size={13} />
+              Continue
+            </button>
+          {/if}
+        </div>
+
         <div class="detail-row">
           <GitBranch size={13} />
           <span class="detail-label">Branch</span>
           <span class="detail-value mono">{workspace.branch}</span>
         </div>
 
-        {#if changeCounts && (changeCounts.additions > 0 || changeCounts.deletions > 0)}
+        {#if workspace.feature_slug}
           <div class="detail-row">
-            <Clock size={13} />
-            <span class="detail-label">Changes</span>
-            <span class="detail-value">
-              <span class="diff-add">+{changeCounts.additions}</span>
-              <span class="diff-del">−{changeCounts.deletions}</span>
-            </span>
+            <Hash size={13} />
+            <span class="detail-label">Slug</span>
+            <span class="detail-value mono">{workspace.feature_slug}</span>
           </div>
         {/if}
 
-        {#if prStatus && prStatus.state !== "none"}
+        {#if phaseStatusLabel()}
           <div class="detail-row">
-            <GitPullRequest size={13} />
-            <span class="detail-label">PR #{prStatus.number}</span>
-            <span class="detail-value">
-              <span class="pr-state pr-{prStatus.state}">{prStateLabel()}</span>
-              {#if prStatus.checks !== "none"}
-                <span class="pr-checks pr-checks-{prStatus.checks}">
-                  {#if prStatus.checks === "passing"}
-                    <CheckCircle size={11} />
-                  {:else if prStatus.checks === "failing"}
-                    <AlertTriangle size={11} />
-                  {:else}
-                    <Circle size={11} />
-                  {/if}
-                  {checksLabel()}
-                </span>
-              {/if}
-            </span>
+            <Activity size={13} />
+            <span class="detail-label">Status</span>
+            <span class="phase-status-pill {phaseStatusTone()}">{phaseStatusLabel()}</span>
           </div>
+        {/if}
 
-          {#if prStatus.url}
-            <div class="detail-row">
-              <ExternalLink size={13} />
-              <span class="detail-label">Link</span>
-              <a class="detail-value pr-link" href={prStatus.url} target="_blank" rel="noopener">
-                {prStatus.url.replace(/^https?:\/\//, '')}
-              </a>
-            </div>
-          {/if}
+        {#if workspace.prd_url}
+          <div class="detail-row">
+            <span class="detail-label">PRD</span>
+            <a class="detail-value prd-link" href={workspace.prd_url} target="_blank" rel="noopener">
+              {workspace.prd_url}
+            </a>
+          </div>
+        {/if}
+
+        {#if workspace.skip_wireframe}
+          <div class="detail-row">
+            <span class="detail-label">Wireframe</span>
+            <span class="detail-value skip-badge">Skipped</span>
+          </div>
         {/if}
       </div>
     </div>
 
     <div class="dialog-footer">
-      <span class="shortcut-hint">Tip: <kbd>&#8984;</kbd>+click card to open directly</span>
-      <button class="go-btn" onclick={onGoToWorkspace}>
-        Go to workspace
-        <ArrowRight size={14} />
-      </button>
+      {#if needsApproval && prdFilePath}
+        <span class="shortcut-hint">Agent is waiting for approval</span>
+        <button class="view-prd-btn" onclick={onViewPrd}>
+          View PRD
+        </button>
+      {:else}
+        <span class="shortcut-hint">Tip: <kbd>&#8984;</kbd>+click card to open directly</span>
+      {/if}
+      {#if workspace.phase === "todo" || !workspace.jj_workspace_path}
+        <button class="go-btn" disabled title="Workspace setup in progress — wait for the JJ workspace to be created">
+          Setting up workspace…
+        </button>
+      {:else}
+        <button class="go-btn" onclick={onGoToWorkspace}>
+          Go to workspace
+          <ArrowRight size={14} />
+        </button>
+      {/if}
     </div>
   </div>
 </div>
@@ -199,6 +243,46 @@
     color: var(--text-dim);
   }
 
+  .phase-status-pill {
+    padding: 0.15rem 0.55rem;
+    border-radius: 10px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    border: 1px solid transparent;
+    width: fit-content;
+  }
+  .phase-status-pill.phase-status-done {
+    color: #10b981;
+    background: color-mix(in srgb, #10b981 10%, transparent);
+    border-color: color-mix(in srgb, #10b981 30%, transparent);
+  }
+  .phase-status-pill.phase-status-needs {
+    color: #ef4444;
+    background: color-mix(in srgb, #ef4444 10%, transparent);
+    border-color: color-mix(in srgb, #ef4444 30%, transparent);
+  }
+  .phase-status-pill.phase-status-neutral {
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--text-secondary) 8%, transparent);
+    border-color: color-mix(in srgb, var(--text-secondary) 20%, transparent);
+  }
+  .phase-status-pill.phase-status-idle {
+    color: #f59e0b;
+    background: color-mix(in srgb, #f59e0b 10%, transparent);
+    border-color: color-mix(in srgb, #f59e0b 30%, transparent);
+  }
+  .phase-status-pill.phase-status-progress {
+    color: #3b82f6;
+    background: color-mix(in srgb, #3b82f6 10%, transparent);
+    border-color: color-mix(in srgb, #3b82f6 30%, transparent);
+  }
+  .phase-status-pill.phase-status-need-merge {
+    color: #f59e0b;
+    background: color-mix(in srgb, #f59e0b 10%, transparent);
+    border-color: color-mix(in srgb, #f59e0b 30%, transparent);
+  }
+
   .status-dot {
     width: 6px;
     height: 6px;
@@ -213,12 +297,6 @@
   }
   .status-badge.running { color: var(--accent); }
 
-  .status-badge.reviewing .status-dot {
-    background: var(--accent);
-    animation: pulse-slow 3s ease-in-out infinite;
-  }
-  .status-badge.reviewing { color: var(--accent); }
-
   .status-badge.creating .status-dot {
     background: var(--accent);
     animation: pulse 1s ease-in-out infinite;
@@ -230,6 +308,27 @@
   }
   .status-badge.waiting { color: var(--status-ok); }
 
+  .status-badge.need-approval .status-dot {
+    background: #f59e0b;
+    box-shadow: 0 0 6px color-mix(in srgb, #f59e0b 50%, transparent);
+    animation: pulse 2s ease-in-out infinite;
+  }
+  .status-badge.need-approval { color: #f59e0b; }
+
+  .status-badge.needs-you .status-dot {
+    background: #ef4444;
+    box-shadow: 0 0 6px color-mix(in srgb, #ef4444 50%, transparent);
+    animation: pulse 2s ease-in-out infinite;
+  }
+  .status-badge.needs-you { color: #ef4444; }
+
+  .status-badge.need-merge .status-dot {
+    background: #f59e0b;
+    box-shadow: 0 0 6px color-mix(in srgb, #f59e0b 50%, transparent);
+    animation: pulse 2s ease-in-out infinite;
+  }
+  .status-badge.need-merge { color: #f59e0b; }
+
   .status-elapsed {
     font-family: var(--font-mono);
     font-size: 0.62rem;
@@ -239,11 +338,6 @@
   @keyframes pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.4; }
-  }
-
-  @keyframes pulse-slow {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.3; }
   }
 
   .close-btn {
@@ -292,8 +386,6 @@
     min-height: 0;
   }
 
-  /* ── Markdown body (task description) ─── */
-
   .markdown-body :global(h1),
   .markdown-body :global(h2),
   .markdown-body :global(h3),
@@ -321,13 +413,8 @@
     line-height: 1.5;
   }
 
-  .markdown-body :global(> p:first-child) {
-    margin-top: 0;
-  }
-
-  .markdown-body :global(> p:last-child) {
-    margin-bottom: 0;
-  }
+  .markdown-body :global(> p:first-child) { margin-top: 0; }
+  .markdown-body :global(> p:last-child) { margin-bottom: 0; }
 
   .markdown-body :global(ul),
   .markdown-body :global(ol) {
@@ -340,18 +427,9 @@
     line-height: 1.45;
   }
 
-  .markdown-body :global(li > p) {
-    margin: 0.05rem 0;
-  }
-
   .markdown-body :global(strong) {
     color: var(--text-bright);
     font-weight: 600;
-  }
-
-  .markdown-body :global(em) {
-    font-style: italic;
-    color: var(--text-primary);
   }
 
   .markdown-body :global(a) {
@@ -392,19 +470,6 @@
     color: var(--text-primary);
   }
 
-  .markdown-body :global(hr) {
-    border: none;
-    border-top: 1px solid var(--border);
-    margin: 0.5rem 0;
-  }
-
-  .markdown-body :global(blockquote) {
-    margin: 0.3rem 0;
-    padding: 0.1rem 0.6rem;
-    border-left: 3px solid var(--border-light);
-    color: var(--text-dim);
-  }
-
   .detail-rows {
     display: flex;
     flex-direction: column;
@@ -420,6 +485,11 @@
     gap: 0.4rem;
     font-size: 0.75rem;
     color: var(--text-dim);
+  }
+
+  .detail-row.phase-row {
+    flex-wrap: wrap;
+    gap: 0.5rem;
   }
 
   .detail-label {
@@ -439,35 +509,63 @@
     font-size: 0.72rem;
   }
 
-  .diff-add { color: var(--diff-add); font-family: var(--font-mono); font-size: 0.72rem; }
-  .diff-del { color: var(--diff-del); font-family: var(--font-mono); font-size: 0.72rem; margin-left: 0.3rem; }
-
-  .pr-state {
+  .phase-badge {
+    font-size: 0.7rem;
     font-weight: 600;
-    font-size: 0.72rem;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
+    border-radius: 4px;
+    padding: 0.1rem 0.4rem;
+    text-transform: capitalize;
   }
-  .pr-open { color: var(--status-ok); }
-  .pr-merged { color: #a78bfa; }
-  .pr-closed { color: var(--diff-del); }
 
-  .pr-checks {
+  .continue-btn {
     display: inline-flex;
     align-items: center;
-    gap: 0.2rem;
-    margin-left: 0.4rem;
+    gap: 0.25rem;
+    padding: 0.2rem 0.45rem;
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+    border-radius: 5px;
+    color: var(--accent);
+    font-family: inherit;
     font-size: 0.68rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+    margin-left: auto;
   }
-  .pr-checks-passing { color: var(--status-ok); }
-  .pr-checks-failing { color: var(--diff-del); }
-  .pr-checks-pending { color: var(--text-dim); }
 
-  .pr-link {
+  .continue-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  .continue-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .advance-phase-btn:hover {
+    background: color-mix(in srgb, var(--status-ok) 20%, transparent);
+    border-color: color-mix(in srgb, var(--status-ok) 40%, transparent);
+  }
+
+  .skip-badge {
+    font-size: 0.68rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    background: var(--border);
+    border-radius: 4px;
+    padding: 0.1rem 0.4rem;
+  }
+
+  .prd-link {
     color: var(--accent);
     text-decoration: none;
     font-size: 0.72rem;
-    font-family: var(--font-mono);
   }
-  .pr-link:hover {
+  .prd-link:hover {
     text-decoration: underline;
   }
 
@@ -511,8 +609,64 @@
     transition: background 0.15s, border-color 0.15s;
   }
 
-  .go-btn:hover {
+  .go-btn:hover:not(:disabled) {
     background: color-mix(in srgb, var(--accent) 20%, transparent);
     border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  }
+
+  .go-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--text-secondary) 8%, transparent);
+    border-color: color-mix(in srgb, var(--text-secondary) 20%, transparent);
+  }
+
+  .approval-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .approve-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.45rem 0.85rem;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    border-radius: 6px;
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+
+  .approve-btn:hover {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  }
+
+  .view-prd-btn {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.45rem 0.75rem;
+    background: transparent;
+    border: 1px solid var(--border-light);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }
+
+  .view-prd-btn:hover {
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--text-primary) 30%, transparent);
+    background: var(--bg-hover);
   }
 </style>

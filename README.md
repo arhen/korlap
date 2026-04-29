@@ -1,6 +1,5 @@
-> [!WARNING]  
-> This is an alpha-quality software, where major parts of the code was written by Claude. It is usable at least for the maintainer's use cases and workflows.
-> By using this you acknowledge that this tool will undergo tons of changes anytime as the maintainer wishes and deems appropriate.
+> [!WARNING]
+> Alpha-quality software. Major parts written by Claude. Usable for the maintainer's workflows. Expect breaking changes anytime.
 
 # Korlap
 
@@ -10,62 +9,101 @@ A macOS kanban app for running multiple [Claude Code](https://docs.anthropic.com
 
 <img width="1380" height="889" alt="image" src="https://github.com/user-attachments/assets/b19b4714-e2db-418e-8a82-dacd943a31e3" />
 
-
-
-Built with Tauri v2, Svelte 5, and Rust. Primary support for macOS, may or may not run well on the other platforms.
+Built with Tauri v2, Svelte 5, and Rust. Primary support for macOS.
 
 ## What it does
 
 Korlap puts the developer in the role of orchestrator. You define tasks, spawn agents explicitly, and review their output. Nothing runs without your intent.
 
-The interface has two modes. **Plan** is a kanban board where each card is a task for an AI agent. When a task moves to "In Progress," Korlap creates a workspace: a git worktree on its own branch with a dedicated Claude Code agent. **Work** is where you interact with individual agents, read their diffs, run scripts, and review changes before they merge.
+Two modes:
+- **Plan** — kanban board where each card is a task for an AI agent. Moving a card to "In Progress" creates a workspace: a git worktree on its own branch with a dedicated agent.
+- **Work** — interact with individual agents, read diffs, run scripts, review changes before merge.
 
-The core assumption: the kanban board is for AI agents, and each task maps to an isolated workspace.
+The kanban board is for AI agents. Each task maps to an isolated workspace.
 
-### Features
+## Features
 
-- **Task board.** Four-column kanban (Todo, In Progress, Review, Done) that drives agent lifecycle.
-- **Workspace isolation.** Each agent gets a full worktree copy of the repo on a dedicated branch.
-- **Structured chat.** Agent output parsed from `--output-format stream-json`, rendered as a rich message list.
-- **Language Server Protocol (LSP).** LSP integration for a more efficient editing and navigation for agent and human.
-- **Diff viewer.** See what each agent changed against the base branch, with syntax highlighting.
-- **Review flow.** Opus-powered evaluation of diffs before merging.
-- **Script runner.** Run shell commands inside any worktree without leaving the app.
-- **`gh` profile support.** Bind a GitHub auth profile per repo so tokens stay scoped to the right org.
+### Task board & workspaces
+- Four-column kanban (Todo, In Progress, Review, Done) drives agent lifecycle.
+- Arrow-key navigation, drag-and-drop, markdown task descriptions.
+- Each agent gets a full worktree on a dedicated branch.
+- Combo workspace creation from multiple PRs.
+- PR checkout creates review workspaces from open PRs.
+- Manual checkout dialog for custom branch names.
+- Jira import for task ingest.
 
-The name comes from Indonesian *koordinator lapangan* (field coordinator). The person who orchestrates parallel operations on the ground.
+### Agent interaction
+- Structured chat from `--output-format stream-json`, rendered as a rich message list.
+- Model selector per chat / per task (Opus, Sonnet, Haiku).
+- Compact prompts + Haiku for utility commands cut token usage.
+- Per-workspace token consumption tracking.
+- Queued messages with "Send now" button.
+- ⌘J toggles and focuses the chat pane.
+- Codex agent support alongside Claude.
+- Autopilot mode with staging workspace.
+
+### Code intelligence
+- LSP integration (Rust, TypeScript, Python, etc.) — hover, goto-def, diagnostics, rename — for both agent and human use.
+- LSP server stop/restart controls.
+- Diff viewer with syntax highlighting, go-to-line, "open in files".
+- CodeMirror 6 editor with YAML and other language support.
+- Repo-level file browser, terminal, and script runner in plan mode.
+- Fuzzy file search (⌘F) and grep content search (⇧⌘F).
+- Dotfiles visible in browser and search.
+
+### Review flow
+- Opus-powered diff evaluation before merge.
+- Quote-from-diff to chat.
+
+### Scripting & terminals
+- Multiple named run scripts with stop capability.
+- Streaming output popover for script runs.
+- ⌘R runs/stops scripts in both plan and workspace mode.
+- xterm.js terminals via raw PTY.
+- Fish, zsh, bash shells supported. Login shell env captured for spawned processes.
+
+### MCP & integrations
+- Built-in MCP server exposes todos, files, LSP to agents.
+- Third-party MCP server config with OAuth support.
+- `gh` profile binding per repo — tokens scoped per org, never globally mutated.
+- Git hosting abstracted behind a `GitServiceProvider` trait.
+
+### UI
+- Custom tooltip system with keyboard shortcut badges.
+- Multiple themes including slate high-contrast.
+- Breadcrumb navigation between plan and work modes.
+- Unified toolbar for pane tabs and terminal toggle.
+
+The name comes from Indonesian *koordinator lapangan* (field coordinator) — the person who orchestrates parallel operations on the ground.
 
 ## Prerequisites
 
-- [Bun](https://bun.sh/) (package manager + runtime)
-- [Rust](https://rustup.rs/) (stable toolchain)
-- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed and authenticated
-- [GitHub CLI](https://cli.github.com/) (`gh`) if you want profile switching
+- [Bun](https://bun.sh/)
+- [Rust](https://rustup.rs/) (stable)
+- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) authenticated
+- [GitHub CLI](https://cli.github.com/) (`gh`) for profile switching
 
 ## Getting started
 
 ```bash
-# Install frontend dependencies
 bun install
-
-# Run in development mode (starts both Vite dev server and Tauri)
-bun tauri dev
-
-# Build the app bundle
-bun tauri build
+bun tauri dev          # dev mode
+bun tauri build        # bundle
 ```
 
-That's it. The app opens, you add a repo via the folder picker, and create your first workspace.
+Open the app, add a repo via folder picker, create your first workspace.
 
 ## Tech stack
 
-| Layer | Choice | Why |
-|-------|--------|-----|
-| Shell | Tauri v2 | Rust backend with native process and PTY control |
-| UI | Svelte 5 | Runes reactivity, minimal runtime cost |
-| Runtime | Bun | Fast installs, built-in TypeScript |
-| Styling | Tailwind v4 | Zero config |
-| Terminal | xterm.js | Standard terminal emulator for the raw PTY tab |
+| Layer | Choice |
+|-------|--------|
+| Shell | Tauri v2 |
+| UI | Svelte 5 (runes) |
+| Runtime | Bun |
+| Styling | Plain CSS + theme tokens |
+| Editor | CodeMirror 6 |
+| Terminal | xterm.js |
+| Code intel | LSP |
 
 ## Contributing
 

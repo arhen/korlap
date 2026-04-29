@@ -103,6 +103,12 @@ pub async fn regenerate_hot(
     let providers = providers.inner().clone();
 
     tauri::async_runtime::spawn_blocking(move || {
+        // Skip context building for workflow master folders (not git repos)
+        if !repo_path.join(".git").exists() && !repo_path.join(".jj").exists() {
+            tracing::info!("Skipping context build for non-git workflow folder: {}", repo_path.display());
+            return Ok::<(), String>(());
+        }
+
         let _ = std::fs::create_dir_all(&context_dir);
 
         let timestamp = iso_timestamp();
@@ -189,6 +195,7 @@ pub async fn regenerate_hot(
         if let Err(e) = std::fs::write(context_dir.join("hot.md"), &content) {
             tracing::warn!("Failed to write hot.md: {}", e);
         }
+        Ok(())
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?;

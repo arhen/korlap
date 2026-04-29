@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use crate::commands::helpers::{inject_shell_env, strip_ansi};
 
 use super::{
-    CliStatus, CreateRepoOptions, GitServiceProvider, PrDetail, PrEntry, PrStatus, RepoEntry,
-    ServiceProfile,
+    CliStatus, CreateRepoOptions, GitServiceProvider, PrComment, PrDetail, PrEntry, PrReview,
+    PrReviewActivity, PrStatus, RepoEntry, ServiceProfile,
 };
 
 /// PID of the in-flight `gh auth login` process, or 0 if none.
@@ -449,7 +449,7 @@ impl GitServiceProvider for GitHubProvider {
             "view",
             branch,
             "--json",
-            "state,url,number,title,statusCheckRollup,mergeable,additions,deletions",
+            "state,url,number,title,statusCheckRollup,mergeable,additions,deletions,reviewDecision",
         ]);
         let output = gh_cmd
             .output()
@@ -466,6 +466,7 @@ impl GitServiceProvider for GitHubProvider {
                 additions: 0,
                 deletions: 0,
                 ahead_by: 0,
+                review_decision: String::new(),
             });
         }
 
@@ -543,6 +544,12 @@ impl GitServiceProvider for GitHubProvider {
             }
         };
 
+        let review_decision = v
+            .get("reviewDecision")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+
         Ok(PrStatus {
             state: pr_state,
             url,
@@ -553,6 +560,7 @@ impl GitServiceProvider for GitHubProvider {
             additions,
             deletions,
             ahead_by,
+            review_decision,
         })
     }
 
@@ -674,6 +682,165 @@ impl GitServiceProvider for GitHubProvider {
             base_branch: pr["baseRefName"].as_str().unwrap_or("").to_string(),
             url: pr["url"].as_str().unwrap_or("").to_string(),
             body: pr["body"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    fn get_pr_review_activity(
+        &self,
+        _repo_path: &Path,
+        repo_id: &str,
+        pr_number: i64,
+        since_iso: &str,
+        token: &Option<String>,
+    ) -> Result<PrReviewActivity, String> {
+        let mut cmd = Command::new("gh");
+        cmd.args([
+            "pr",
+            "view",
+            &pr_number.to_string(),
+            "--repo",
+            repo_id,
+            "--json",
+            "state,mergedAt,mergeable,reviewDecision,statusCheckRollup,comments,reviews",
+        ]);
+        inject_shell_env(&mut cmd);
+        if let Some(ref t) = token {
+            cmd.env("GH_TOKEN", t);
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run gh pr view: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("gh pr view failed: {}", stderr.trim()));
+        }
+
+        let v: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("Failed to parse gh pr view output: {}", e))?;
+
+        let state = v
+            .get("state")
+            .and_then(|s| s.as_str())
+            .unwrap_or("OPEN")
+            .to_lowercase();
+        let merged_at = v
+            .get("mergedAt")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let review_decision = v
+            .get("reviewDecision")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mergeable = v
+            .get("mergeable")
+            .and_then(|s| s.as_str())
+            .unwrap_or("UNKNOWN")
+            .to_lowercase();
+
+        let checks =
+            if let Some(checks_arr) = v.get("statusCheckRollup").and_then(|c| c.as_array()) {
+                if checks_arr.is_empty() {
+                    "none".to_string()
+                } else {
+                    let any_failing = checks_arr.iter().any(|c| {
+                        let conclusion =
+                            c.get("conclusion").and_then(|s| s.as_str()).unwrap_or("");
+                        conclusion == "FAILURE"
+                            || conclusion == "ERROR"
+                            || conclusion == "TIMED_OUT"
+                    });
+                    let all_done = checks_arr.iter().all(|c| {
+                        let status = c.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                        status == "COMPLETED"
+                    });
+                    if any_failing {
+                        "failing".to_string()
+                    } else if all_done {
+                        "passing".to_string()
+                    } else {
+                        "pending".to_string()
+                    }
+                }
+            } else {
+                "none".to_string()
+            };
+
+        let after = since_iso.trim();
+
+        let new_comments: Vec<PrComment> = v
+            .get("comments")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| {
+                        let created_at = c.get("createdAt").and_then(|s| s.as_str()).unwrap_or("");
+                        if !after.is_empty() && created_at <= after {
+                            return None;
+                        }
+                        let author = c
+                            .get("author")
+                            .and_then(|a| a.get("login"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let body = c.get("body").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                        Some(PrComment {
+                            author,
+                            body,
+                            created_at: created_at.to_string(),
+                            path: c.get("path").and_then(|s| s.as_str()).map(|s| s.to_string()),
+                            line: c.get("line").and_then(|n| n.as_i64()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let new_reviews: Vec<PrReview> = v
+            .get("reviews")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| {
+                        let submitted_at =
+                            r.get("submittedAt").and_then(|s| s.as_str()).unwrap_or("");
+                        if !after.is_empty() && submitted_at <= after {
+                            return None;
+                        }
+                        let author = r
+                            .get("author")
+                            .and_then(|a| a.get("login"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let state = r
+                            .get("state")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let body = r.get("body").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                        Some(PrReview {
+                            author,
+                            state,
+                            body,
+                            submitted_at: submitted_at.to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(PrReviewActivity {
+            state,
+            merged_at,
+            review_decision,
+            mergeable,
+            checks,
+            new_comments,
+            new_reviews,
         })
     }
 }

@@ -15,9 +15,64 @@ export interface RepoDetail {
   gh_profile: string | null;
   display_name: string;
   default_branch: string;
+  is_workflow_workspace: boolean;
 }
 
-export type AgentProvider = "claude" | "codex";
+export type WorkflowPhase =
+  | "todo"
+  | "brainstorming"
+  | "prd_creation"
+  | "prd_splitting"
+  | "implementation"
+  | "pr_submission"
+  | "pr_review"
+  | "completion";
+
+export type TaskType = "bug" | "feature" | "improvement" | "research" | "task";
+
+export type KanbanLane = "backlog" | "plan" | "build" | "pr_submitted" | "review" | "done";
+
+export const KANBAN_LANES: KanbanLane[] = ["backlog", "plan", "build", "pr_submitted", "review", "done"];
+
+export const LANE_LABELS: Record<KanbanLane, string> = {
+  backlog: "Backlog",
+  plan: "Plan",
+  build: "Build",
+  pr_submitted: "PR Submitted",
+  review: "Review",
+  done: "Done",
+};
+
+/** Maps each phase to its kanban lane */
+export function phaseToLane(phase: WorkflowPhase): KanbanLane {
+  switch (phase) {
+    case "todo":
+      return "backlog";
+    case "brainstorming":
+    case "prd_creation":
+      return "plan";
+    case "prd_splitting":
+    case "implementation":
+      return "build";
+    case "pr_submission":
+      return "pr_submitted";
+    case "pr_review":
+      return "review";
+    case "completion":
+      return "done";
+  }
+}
+
+export const PHASE_LABELS: Record<WorkflowPhase, string> = {
+  todo: "Todo",
+  brainstorming: "Brainstorming",
+  prd_creation: "PRD",
+  prd_splitting: "PRD Split",
+  implementation: "Implement",
+  pr_submission: "PR Submission",
+  pr_review: "PR Review",
+  completion: "Done",
+};
 
 export interface WorkspaceInfo {
   id: string;
@@ -32,10 +87,18 @@ export interface WorkspaceInfo {
   task_description?: string | null;
   source_todo_id?: string | null;
   custom_branch?: boolean;
-  provider_override?: AgentProvider | null;
   source_pr?: SourcePr | null;
   source_prs?: SourcePr[] | null;
   base_branch?: string | null;
+  // Workflow fields
+  phase: WorkflowPhase;
+  task_type: TaskType;
+  prd_url?: string | null;
+  skip_wireframe: boolean;
+  feature_slug: string;
+  jj_workspace_path?: string | null;
+  /** From .workflow-state.json: "idle" | "inprogress" | "completed" | etc. */
+  phase_status?: string | null;
 }
 
 export interface SourcePr {
@@ -47,7 +110,7 @@ export interface SourcePr {
 }
 
 export interface ProviderInfo {
-  provider: AgentProvider;
+  provider: string;
   supports_thinking: boolean;
   supports_plan_mode: boolean;
   models: ModelOption[];
@@ -64,6 +127,7 @@ export interface ToolUseInfo {
 export type AgentEvent =
   | { type: "assistant_message"; text: string; tool_uses: ToolUseInfo[]; thinking?: string }
   | { type: "usage"; input_tokens: number; output_tokens: number; cumulative: boolean }
+  | { type: "jj_workspace_path"; path: string }
   | { type: "done" }
   | { type: "error"; message: string };
 
@@ -201,21 +265,52 @@ export async function checkoutDefaultBranch(repoId: string): Promise<void> {
   return invoke("checkout_default_branch", { repoId });
 }
 
-// ── Workspace ────────────────────────────────────────────────────────
+// ── Workspace (Workflow-based) ───────────────────────────────────────
 
-export async function createWorkspace(
-  repoId: string,
-  taskTitle?: string,
-  taskDescription?: string,
-  sourceTodoId?: string,
-  customBranch?: string,
+export interface BindWorkspaceOptions {
+  repoId: string;
+  featureSlug: string;
+  taskTitle: string;
+  taskDescription?: string;
+  taskType: TaskType;
+  prdUrl?: string;
+  skipWireframe: boolean;
+}
+
+export async function bindWorkspace(
+  options: BindWorkspaceOptions,
 ): Promise<WorkspaceInfo> {
-  return invoke<WorkspaceInfo>("create_workspace", {
-    repoId,
-    taskTitle: taskTitle ?? null,
-    taskDescription: taskDescription ?? null,
-    sourceTodoId: sourceTodoId ?? null,
-    customBranch: customBranch ?? null,
+  return invoke<WorkspaceInfo>("bind_workspace", {
+    repoId: options.repoId,
+    featureSlug: options.featureSlug,
+    taskTitle: options.taskTitle,
+    taskDescription: options.taskDescription ?? null,
+    taskType: options.taskType,
+    prdUrl: options.prdUrl ?? null,
+    skipWireframe: options.skipWireframe,
+  });
+}
+
+export async function discoverWorkspaces(
+  repoId: string,
+): Promise<WorkspaceInfo[]> {
+  return invoke<WorkspaceInfo[]>("discover_workspaces", { repoId });
+}
+
+export async function advancePhase(
+  workspaceId: string,
+  newPhase: WorkflowPhase,
+): Promise<WorkspaceInfo> {
+  return invoke<WorkspaceInfo>("advance_phase", { workspaceId, newPhase });
+}
+
+export async function updateJjWorkspacePath(
+  workspaceId: string,
+  jjWorkspacePath: string,
+): Promise<WorkspaceInfo> {
+  return invoke<WorkspaceInfo>("update_jj_workspace_path", {
+    workspaceId,
+    jjWorkspacePath,
   });
 }
 
@@ -344,6 +439,10 @@ export async function writeRepoFile(
   return invoke("write_repo_file", { repoId, relativePath, content });
 }
 
+export async function openFile(path: string): Promise<void> {
+  return invoke("open_file", { path });
+}
+
 // ── Agent ────────────────────────────────────────────────────────────
 
 export interface ModelOption {
@@ -390,9 +489,10 @@ export async function getWorkspaceProviderInfo(workspaceId: string): Promise<Pro
 
 export async function switchWorkspaceProvider(
   workspaceId: string,
-  provider: AgentProvider,
+  _provider: string,
 ): Promise<void> {
-  return invoke("switch_workspace_provider", { workspaceId, provider });
+  // Claude-only now — no-op
+  return Promise.resolve();
 }
 
 export async function sendMessage(
@@ -643,6 +743,40 @@ export interface PrStatus {
   additions: number;
   deletions: number;
   ahead_by: number;
+  review_decision: "" | "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
+}
+
+export interface PrComment {
+  author: string;
+  body: string;
+  created_at: string;
+  path?: string | null;
+  line?: number | null;
+}
+
+export interface PrReview {
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+}
+
+export interface PrReviewActivity {
+  state: "open" | "merged" | "closed";
+  merged_at?: string | null;
+  review_decision: "" | "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
+  mergeable: "mergeable" | "conflicting" | "unknown";
+  checks: "pending" | "passing" | "failing" | "none";
+  new_comments: PrComment[];
+  new_reviews: PrReview[];
+}
+
+export async function getPrReviewActivity(
+  repoId: string,
+  prNumber: number,
+  sinceIso: string,
+): Promise<PrReviewActivity> {
+  return invoke<PrReviewActivity>("get_pr_review_activity", { repoId, prNumber, sinceIso });
 }
 
 export async function getPrStatus(workspaceId: string): Promise<PrStatus> {
@@ -653,7 +787,7 @@ export async function getPrTemplate(repoId: string): Promise<string> {
   return invoke<string>("get_pr_template", { repoId });
 }
 
-// ── PR checkout ─────────────────────────────────────────────────────
+// ── PR checkout (deprecated for workflow workspaces) ────────────────
 
 export interface RepoPrEntry {
   number: number;
@@ -722,7 +856,8 @@ export interface RepoSettings {
   system_prompt: string;
   lsp_servers: Record<string, LspServerConfig>;
   mcp_servers: Record<string, McpServerConfig>;
-  agent_provider: AgentProvider;
+  autopilot_auto_approve_plans: boolean;
+  autopilot_auto_merge: boolean;
 }
 
 export async function getRepoSettings(repoId: string): Promise<RepoSettings> {
@@ -885,8 +1020,14 @@ export function onTodosChanged(
 
 // ── Suggested replies ────────────────────────────────────────────────
 
-export async function suggestReplies(text: string): Promise<string[]> {
-  return invoke<string[]>("suggest_replies", { text });
+export interface SuggestedReplies {
+  replies: string[];
+  /** "high" = generic auto-reply safe; "low" = needs human judgement */
+  confidence: "high" | "low";
+}
+
+export async function suggestReplies(text: string): Promise<SuggestedReplies> {
+  return invoke<SuggestedReplies>("suggest_replies", { text });
 }
 
 // ── Staging ─────────────────────────────────────────────────────────
@@ -920,10 +1061,80 @@ export async function getSystemResources(): Promise<SystemResources> {
   return invoke<SystemResources>("get_system_resources");
 }
 
+export interface RequiredTool {
+  name: string;
+  installed: boolean;
+  install_hint: string;
+}
+
+export interface RequiredToolsCheck {
+  all_installed: boolean;
+  tools: RequiredTool[];
+}
+
+export async function checkRequiredTools(): Promise<RequiredToolsCheck> {
+  return invoke<RequiredToolsCheck>("check_required_tools");
+}
+
+export interface FrndosRootCheck {
+  valid: boolean;
+  reason: string;
+}
+
+export async function validateFrndosRoot(path: string): Promise<FrndosRootCheck> {
+  return invoke<FrndosRootCheck>("validate_frndos_root", { path });
+}
+
 // ── Autopilot ───────────────────────────────────────────────────────
 
 export async function prioritizeTodos(todoJson: string): Promise<string[]> {
   return invoke<string[]>("prioritize_todos", { todoJson });
+}
+
+// ── Workflow state + sessions ───────────────────────────────────────
+
+export async function getWorkflowState(workspaceId: string): Promise<Record<string, unknown>> {
+  return invoke<Record<string, unknown>>("get_workflow_state", { workspaceId });
+}
+
+export async function clearSession(workspaceId: string): Promise<void> {
+  return invoke("clear_session", { workspaceId });
+}
+
+export async function killSetupAgent(workspaceId: string): Promise<void> {
+  return invoke("kill_setup_agent", { workspaceId });
+}
+
+export interface PhaseCompletionResult {
+  completed: boolean;
+  confidence: "high" | "low";
+  reason: string;
+}
+
+export async function detectPhaseCompletion(
+  phase: string,
+  lastAssistantText: string,
+): Promise<PhaseCompletionResult> {
+  return invoke<PhaseCompletionResult>("detect_phase_completion", { phase, lastAssistantText });
+}
+
+export type AgentBlockerKind =
+  | "external_blocker"
+  | "code_fix_attempted"
+  | "code_fix_impossible"
+  | "in_progress"
+  | "normal";
+
+export interface AgentBlockerResult {
+  kind: AgentBlockerKind;
+  confidence: "high" | "low";
+  summary: string;
+}
+
+export async function classifyAgentBlocker(
+  lastAssistantText: string,
+): Promise<AgentBlockerResult> {
+  return invoke<AgentBlockerResult>("classify_agent_blocker", { lastAssistantText });
 }
 
 export interface AutopilotAction {

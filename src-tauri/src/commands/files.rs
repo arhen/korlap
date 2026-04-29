@@ -735,3 +735,36 @@ pub fn read_workspace_file(
         Ok(content)
     }
 }
+
+// ── Open file with system default application ────────────────────────
+
+#[tauri::command]
+pub async fn open_file(path: String) -> Result<(), String> {
+    let path_obj = std::path::PathBuf::from(&path);
+    if !path_obj.exists() {
+        return Err(format!("File not found: {}", path));
+    }
+
+    #[cfg(target_os = "macos")]
+    let cmd = std::process::Command::new("open")
+        .arg(&path)
+        .spawn();
+
+    #[cfg(target_os = "linux")]
+    let cmd = std::process::Command::new("xdg-open")
+        .arg(&path)
+        .spawn();
+
+    #[cfg(target_os = "windows")]
+    let cmd = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &path])
+        .spawn();
+
+    match cmd {
+        Ok(mut child) => {
+            let _ = child.wait();
+            Ok(())
+        }
+        Err(e) => Err(format!("Failed to open file: {}", e)),
+    }
+}

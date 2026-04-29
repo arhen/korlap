@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { WorkspaceInfo, PrStatus } from "$lib/ipc";
+  import type { WorkspaceInfo, WorkflowPhase, KanbanLane } from "$lib/ipc";
+  import { phaseToLane, KANBAN_LANES, LANE_LABELS } from "$lib/ipc";
   import type { PastedImage } from "$lib/chat-utils";
   import KanbanColumn from "./KanbanColumn.svelte";
   import KanbanCard from "./KanbanCard.svelte";
@@ -30,16 +31,14 @@
 
   interface Props {
     todos: TodoItem[];
-    inProgress: WorkspaceInfo[];
-    review: WorkspaceInfo[];
-    done: WorkspaceInfo[];
-    prStatusMap: Map<string, PrStatus>;
-    changeCounts: Map<string, { additions: number; deletions: number }>;
-    reviewingWsIds: Set<string>;
+    workspaces: WorkspaceInfo[];
     creatingWsId: string | null;
     repoId?: string;
     repoName?: string;
     defaultThinkingMode?: boolean;
+    needsApprovalByWorkspace?: Set<string>;
+    needsHumanByWorkspace?: Map<string, string>;
+    needsMergeByWorkspace?: Set<string>;
     onCardClick: (wsId: string) => void;
     onSpawnAgent: (todoId: string) => void;
     onNewTodo: (data: TaskData) => void;
@@ -48,7 +47,8 @@
     onRemoveTodo: (todoId: string) => void;
     onToggleReady: (todoId: string) => void;
     onRemoveWorkspace: (wsId: string) => void;
-    onRemoveAllDone: () => void;
+    onContinueWorkspace?: (wsId: string) => void;
+    onViewPrd?: (wsId: string) => void;
     onManualCheckout: (data: ManualCheckoutData) => void;
     onPrCheckout: (prNumber: number) => void;
     onComboCheckout: (prNumbers: number[]) => void;
@@ -65,16 +65,14 @@
 
   let {
     todos,
-    inProgress,
-    review,
-    done,
-    prStatusMap,
-    changeCounts,
-    reviewingWsIds,
+    workspaces,
     creatingWsId,
     repoId,
     repoName,
     defaultThinkingMode = false,
+    needsApprovalByWorkspace = new Set<string>(),
+    needsHumanByWorkspace = new Map<string, string>(),
+    needsMergeByWorkspace = new Set<string>(),
     onCardClick,
     onSpawnAgent,
     onNewTodo,
@@ -83,7 +81,8 @@
     onRemoveTodo,
     onToggleReady,
     onRemoveWorkspace,
-    onRemoveAllDone,
+    onContinueWorkspace,
+    onViewPrd,
     onManualCheckout,
     onPrCheckout,
     onComboCheckout,
@@ -104,9 +103,6 @@
   let showComboCheckout = $state(false);
   let showJiraImport = $state(false);
   let editingTodo = $state<TodoItem | null>(null);
-  let showDoneMenu = $state(false);
-  let doneMenuBtnEl = $state<HTMLButtonElement | null>(null);
-  let doneMenuPos = $state({ top: 0, left: 0 });
   let showMoreMenu = $state(false);
   let moreMenuBtnEl = $state<HTMLButtonElement | null>(null);
   let moreMenuPos = $state({ top: 0, left: 0 });
@@ -116,19 +112,56 @@
     showAddDialog = true;
   }
 
+  // Workspaces in todo phase — shown in the backlog column
+  const todoWorkspaces = $derived(workspaces.filter((ws) => ws.phase === "todo"));
+
+  // Setup-in-progress = session 1 (todo phase) hasn't emitted WORKSPACE_PATH
+  // yet, so the chat there is a throwaway. Block opening it.
+  function isSetupInProgress(ws: WorkspaceInfo): boolean {
+    return ws.phase === "todo" || !ws.jj_workspace_path;
+  }
+  function safeCardClick(ws: WorkspaceInfo) {
+    if (isSetupInProgress(ws)) return;
+    onCardClick(ws.id);
+  }
+
+  // Group workspaces by lane (excluding backlog — those go in the first column with todos)
+  const workspacesByLane = $derived.by(() => {
+    const map = new Map<KanbanLane, WorkspaceInfo[]>();
+    for (const lane of KANBAN_LANES) {
+      map.set(lane, []);
+    }
+    for (const ws of workspaces) {
+      const lane = phaseToLane(ws.phase);
+      if (lane !== "backlog") {
+        map.get(lane)!.push(ws);
+      }
+    }
+    return map;
+  });
+
   // Keyboard navigation
-  let focusedCol = $state(-1); // -1 = no focus
+  let focusedCol = $state(-1);
   let focusedRow = $state(0);
   let boardEl = $state<HTMLDivElement | null>(null);
 
-  // Column data as indexable array: [todo, inProgress, review, done]
-  const columnItems = $derived([todos, inProgress, review, done] as const);
+  // Column data: [backlog (todos + todo workspaces), plan, build, review, done]
+  const totalCols = $derived(KANBAN_LANES.length);
+  const columnItems = $derived.by(() => {
+    const items: unknown[][] = [];
+    // Column 0: backlog = todos + todo workspaces
+    items.push([...todos, ...todoWorkspaces]);
+    // Columns 1-4: plan, build, review, done
+    for (let i = 1; i < KANBAN_LANES.length; i++) {
+      items.push(workspacesByLane.get(KANBAN_LANES[i]) ?? []);
+    }
+    return items;
+  });
 
   function colLen(col: number): number {
     return columnItems[col]?.length ?? 0;
   }
 
-  // Clamp focus when data changes (e.g. card removed)
   function ensureValidFocus() {
     if (focusedCol < 0) return;
     const len = colLen(focusedCol);
@@ -142,9 +175,9 @@
 
   function findFirstNonEmptyCol(startDir: "forward" | "backward"): number {
     if (startDir === "forward") {
-      for (let i = 0; i < 4; i++) { if (colLen(i) > 0) return i; }
+      for (let i = 0; i < totalCols; i++) { if (colLen(i) > 0) return i; }
     } else {
-      for (let i = 3; i >= 0; i--) { if (colLen(i) > 0) return i; }
+      for (let i = totalCols - 1; i >= 0; i--) { if (colLen(i) > 0) return i; }
     }
     return -1;
   }
@@ -152,7 +185,7 @@
   function handleBoardKeydown(e: KeyboardEvent) {
     if (!active) return;
     if (e.defaultPrevented) return;
-    if (showAddDialog || showManualCheckout || showPrCheckout || editingTodo || detailWs || showDoneMenu) return;
+    if (showAddDialog || showManualCheckout || showPrCheckout || editingTodo || detailWs) return;
 
     const target = e.target as HTMLElement;
     if (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable) return;
@@ -189,7 +222,7 @@
         } else {
           const dir = key === "ArrowRight" ? 1 : -1;
           let next = focusedCol + dir;
-          while (next >= 0 && next < 4) {
+          while (next >= 0 && next < totalCols) {
             if (colLen(next) > 0) {
               focusedCol = next;
               focusedRow = Math.min(focusedRow, colLen(next) - 1);
@@ -203,11 +236,22 @@
       case "Enter": {
         if (focusedCol < 0) return;
         if (focusedCol === 0) {
-          const todo = todos[focusedRow];
-          if (todo) editingTodo = todo;
+          // Backlog column: todos first, then todo workspaces
+          if (focusedRow < todos.length) {
+            const todo = todos[focusedRow];
+            if (todo) editingTodo = todo;
+          } else {
+            const wsIdx = focusedRow - todos.length;
+            const ws = todoWorkspaces[wsIdx];
+            if (ws) {
+              if (e.metaKey) safeCardClick(ws);
+              else detailWs = ws;
+            }
+          }
         } else {
-          const lists = [null, inProgress, review, done];
-          const ws = lists[focusedCol]?.[focusedRow];
+          const lane = KANBAN_LANES[focusedCol];
+          const wsList = workspacesByLane.get(lane);
+          const ws = wsList?.[focusedRow];
           if (ws) {
             if (e.metaKey) onCardClick(ws.id);
             else detailWs = ws;
@@ -222,7 +266,6 @@
       }
     }
 
-    // Scroll focused card into view
     if (focusedCol >= 0) {
       requestAnimationFrame(() => {
         boardEl?.querySelector(".card.focused")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -230,20 +273,11 @@
     }
   }
 
-  function openDoneMenu(e: MouseEvent) {
-    e.stopPropagation();
-    if (doneMenuBtnEl) {
-      const rect = doneMenuBtnEl.getBoundingClientRect();
-      doneMenuPos = { top: rect.bottom + 4, left: rect.right };
-    }
-    showDoneMenu = !showDoneMenu;
-  }
-
   function openMoreMenu(e: MouseEvent) {
     e.stopPropagation();
     if (moreMenuBtnEl) {
       const rect = moreMenuBtnEl.getBoundingClientRect();
-      moreMenuPos = { top: rect.top - 4, left: rect.left };
+      moreMenuPos = { top: rect.bottom + 4, left: rect.right };
     }
     showMoreMenu = !showMoreMenu;
   }
@@ -292,7 +326,7 @@
 
 <div class="kanban-wrapper">
 <div class="kanban-board" bind:this={boardEl}>
-  <KanbanColumn title="Todo" count={todos.length}>
+  <KanbanColumn title="Backlog" count={todos.length + todoWorkspaces.length} sticky>
     {#each todos as todo, i (todo.id)}
       <KanbanCard
         type="todo"
@@ -312,7 +346,22 @@
         onToggleReady={() => onToggleReady(todo.id)}
       />
     {/each}
-    {#if todos.length === 0}
+    {#each todoWorkspaces as ws, i (ws.id)}
+      <KanbanCard
+        type="workspace"
+        workspace={ws}
+        isCreating={ws.id === creatingWsId}
+        needsApproval={needsApprovalByWorkspace.has(ws.id)}
+        needsHuman={needsHumanByWorkspace.get(ws.id)}
+        needsMerge={needsMergeByWorkspace.has(ws.id)}
+        focused={focusedCol === 0 && focusedRow === todos.length + i}
+        onClick={(e) => { e.metaKey ? safeCardClick(ws) : detailWs = ws; }}
+        onRemove={() => onRemoveWorkspace(ws.id)}
+        onContinue={onContinueWorkspace ? () => onContinueWorkspace(ws.id) : undefined}
+        {autopilotEnabled}
+      />
+    {/each}
+    {#if todos.length === 0 && todoWorkspaces.length === 0}
       <div class="empty-hint">Add a task to get started</div>
     {/if}
     {#snippet footer()}
@@ -327,70 +376,32 @@
     {/snippet}
   </KanbanColumn>
 
-  <KanbanColumn title="In Progress" count={inProgress.length}>
-    {#each inProgress as ws, i (ws.id)}
-      <KanbanCard
-        type="workspace"
-        workspace={ws}
-        prStatus={prStatusMap.get(ws.id)}
-        changeCounts={changeCounts.get(ws.id)}
-        isReviewing={reviewingWsIds.has(ws.id)}
-        isCreating={ws.id === creatingWsId}
-        focused={focusedCol === 1 && focusedRow === i}
-        onClick={(e) => { e.metaKey ? onCardClick(ws.id) : detailWs = ws; }}
-        onRemove={() => onRemoveWorkspace(ws.id)}
-      />
-    {/each}
-    {#if inProgress.length === 0}
-      <div class="empty-hint">No agents running</div>
-    {/if}
-  </KanbanColumn>
-
-  <KanbanColumn title="Review" count={review.length} accent={review.length > 0}>
-    {#each review as ws, i (ws.id)}
-      <KanbanCard
-        type="workspace"
-        workspace={ws}
-        prStatus={prStatusMap.get(ws.id)}
-        changeCounts={changeCounts.get(ws.id)}
-        isReviewing={reviewingWsIds.has(ws.id)}
-        focused={focusedCol === 2 && focusedRow === i}
-        onClick={(e) => { e.metaKey ? onCardClick(ws.id) : detailWs = ws; }}
-        onRemove={() => onRemoveWorkspace(ws.id)}
-      />
-    {/each}
-    {#if review.length === 0}
-      <div class="empty-hint">Nothing to review</div>
-    {/if}
-  </KanbanColumn>
-
-  <KanbanColumn title="Done" count={done.length} dimmed>
-    {#each done as ws, i (ws.id)}
-      <KanbanCard
-        type="workspace"
-        workspace={ws}
-        prStatus={prStatusMap.get(ws.id)}
-        changeCounts={changeCounts.get(ws.id)}
-        focused={focusedCol === 3 && focusedRow === i}
-        onClick={(e) => { e.metaKey ? onCardClick(ws.id) : detailWs = ws; }}
-        onRemove={() => onRemoveWorkspace(ws.id)}
-      />
-    {/each}
-    {#if done.length === 0}
-      <div class="empty-hint">Completed tasks appear here</div>
-    {/if}
-    {#snippet headerAction()}
-      {#if done.length > 0}
-        <button
-          class="column-menu-btn"
-          bind:this={doneMenuBtnEl}
-          onclick={openDoneMenu}
-        >
-          <Ellipsis size={14} />
-        </button>
+  {#each KANBAN_LANES as lane, colIdx}
+    {@const wsList = colIdx === 0 ? [] : (workspacesByLane.get(lane) ?? [])}
+    {@const colCount = colIdx === 0 ? todos.length + todoWorkspaces.length : wsList.length}
+    {#if colIdx > 0}
+    <KanbanColumn title={LANE_LABELS[lane]} count={colCount}>
+      {#each wsList as ws, i (ws.id)}
+        <KanbanCard
+          type="workspace"
+          workspace={ws}
+          isCreating={ws.id === creatingWsId}
+          needsApproval={needsApprovalByWorkspace.has(ws.id)}
+          needsHuman={needsHumanByWorkspace.get(ws.id)}
+          needsMerge={needsMergeByWorkspace.has(ws.id)}
+          focused={focusedCol === colIdx && focusedRow === i}
+          onClick={(e) => { e.metaKey ? safeCardClick(ws) : detailWs = ws; }}
+          onRemove={() => onRemoveWorkspace(ws.id)}
+          onContinue={onContinueWorkspace ? () => onContinueWorkspace(ws.id) : undefined}
+          {autopilotEnabled}
+        />
+      {/each}
+      {#if wsList.length === 0}
+        <div class="empty-hint">No workspaces</div>
       {/if}
-    {/snippet}
-  </KanbanColumn>
+    </KanbanColumn>
+    {/if}
+  {/each}
 </div>
 
 <AutopilotPill
@@ -410,6 +421,7 @@
   <TaskPopover
     {repoId}
     initialThinkingMode={defaultThinkingMode}
+    workflowMode
     submitLabel="Add"
     onSubmit={handleAddSubmit}
     onSubmitAndStart={handleAddAndStartSubmit}
@@ -457,6 +469,7 @@
     initialPlanMode={editingTodo.planMode}
     initialThinkingMode={editingTodo.thinkingMode}
     initialModel={editingTodo.model}
+    workflowMode
     submitLabel="Save"
     onSubmit={handleEditSubmit}
     onCancel={() => { editingTodo = null; }}
@@ -466,27 +479,16 @@
 {#if detailWs}
   <CardDetailOverlay
     workspace={detailWs}
-    prStatus={prStatusMap.get(detailWs.id)}
-    changeCounts={changeCounts.get(detailWs.id)}
-    isReviewing={reviewingWsIds.has(detailWs.id)}
     isCreating={detailWs.id === creatingWsId}
+    needsApproval={needsApprovalByWorkspace.has(detailWs.id)}
+    needsMerge={needsMergeByWorkspace.has(detailWs.id)}
+    needsHuman={needsHumanByWorkspace.get(detailWs.id) ?? null}
+    {autopilotEnabled}
     onGoToWorkspace={() => { const id = detailWs!.id; detailWs = null; onCardClick(id); }}
+    onContinue={() => { if (onContinueWorkspace) onContinueWorkspace(detailWs!.id); detailWs = null; }}
+    onViewPrd={() => { if (onViewPrd) onViewPrd(detailWs!.id); }}
     onClose={() => { detailWs = null; }}
   />
-{/if}
-
-{#if showDoneMenu}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="dropdown-backdrop" onmousedown={() => { showDoneMenu = false; }}></div>
-  <div class="dropdown-menu" style="top: {doneMenuPos.top}px; left: {doneMenuPos.left}px;">
-    <button
-      class="dropdown-item danger"
-      onclick={() => { showDoneMenu = false; onRemoveAllDone(); }}
-    >
-      <Trash2 size={12} />
-      Remove all
-    </button>
-  </div>
 {/if}
 
 {#if showMoreMenu}
@@ -539,7 +541,21 @@
     padding: 0.75rem;
     flex: 1;
     min-height: 0;
-    min-width: 0;
+    overflow-x: auto;
+    scroll-behavior: smooth;
+  }
+
+  .kanban-board::-webkit-scrollbar {
+    height: 6px;
+  }
+
+  .kanban-board::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .kanban-board::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 3px;
   }
 
   .empty-hint {
@@ -598,26 +614,6 @@
     color: var(--text-secondary);
   }
 
-  .column-menu-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 22px;
-    height: 22px;
-    padding: 0;
-    background: transparent;
-    border: none;
-    border-radius: 4px;
-    color: var(--text-dim);
-    cursor: pointer;
-    opacity: 0.6;
-  }
-
-  .column-menu-btn:hover {
-    background: var(--border);
-    opacity: 1;
-  }
-
   .dropdown-backdrop {
     position: fixed;
     inset: 0;
@@ -658,10 +654,5 @@
   .dropdown-item:hover {
     background: var(--border);
     color: var(--text);
-  }
-
-  .dropdown-item.danger:hover {
-    background: color-mix(in srgb, #e05252 15%, transparent);
-    color: #e05252;
   }
 </style>

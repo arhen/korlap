@@ -1,11 +1,29 @@
 <script lang="ts">
-  import { Zap, ChevronDown, ChevronUp, Loader2, GitPullRequestCreate, Eye, AlertTriangle, ListOrdered, GitMerge, MessageSquare, CircleX } from "lucide-svelte";
+  import { Zap, ChevronDown, ChevronUp, Loader2, GitPullRequestCreate, Eye, AlertTriangle, ListOrdered, GitMerge, MessageSquare, CircleX, UserCheck, RefreshCw, MessagesSquare, CheckCircle2, ArrowRightCircle, Play } from "lucide-svelte";
   import { tooltip } from "$lib/actions";
 
   export interface AutopilotEvent {
     id: string;
     time: number;
-    type: "spawn" | "auto_answer" | "review_start" | "review_done" | "pr_created" | "conflict_resolve" | "prioritized" | "staging_rebuild" | "user_command" | "orchestrator_response" | "error";
+    type:
+      | "spawn"
+      | "auto_answer"
+      | "review_start"
+      | "review_done"
+      | "pr_created"
+      | "conflict_resolve"
+      | "prioritized"
+      | "staging_rebuild"
+      | "user_command"
+      | "orchestrator_response"
+      | "error"
+      | "needs_human"
+      | "pr_polling"
+      | "pr_feedback"
+      | "pr_merged"
+      | "phase_advance"
+      | "continue"
+      | "done";
     message: string;
     wsId?: string;
     wsName?: string;
@@ -81,6 +99,13 @@
       case "user_command": return MessageSquare;
       case "orchestrator_response": return MessageSquare;
       case "error": return CircleX;
+      case "needs_human": return UserCheck;
+      case "pr_polling": return RefreshCw;
+      case "pr_feedback": return MessagesSquare;
+      case "pr_merged": return GitMerge;
+      case "phase_advance": return ArrowRightCircle;
+      case "continue": return Play;
+      case "done": return CheckCircle2;
       default: return Zap;
     }
   }
@@ -142,8 +167,8 @@
               >
                 <Icon size={11} class="event-icon" />
                 <span class="event-text">
-                  {#if event.wsId}
-                    <button class="event-ws-link" onclick={() => onCardClick(event.wsId!)}>{event.wsName ?? event.wsId}</button>:
+                  {#if event.wsId && event.wsName}
+                    <button class="event-ws-link" onclick={() => onCardClick(event.wsId!)}>{event.wsName}</button>:
                   {/if}
                   {event.message}
                 </span>

@@ -3,12 +3,14 @@ pub mod git_provider;
 mod lsp;
 mod mcp_api;
 mod state;
+mod workflow_watcher;
 #[cfg(target_os = "macos")]
 mod traffic;
 
 use state::AppState;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use workflow_watcher::WorkflowStateWatcher;
 
 #[cfg(target_os = "macos")]
 fn macos_major_version() -> Option<u32> {
@@ -45,6 +47,7 @@ pub fn run() {
                 context_meta: HashMap::new(),
                 context_agents: HashMap::new(),
                 script_pids: HashMap::new(),
+                discard_next_session: std::collections::HashSet::new(),
             };
 
             if let Err(e) = app_state.load() {
@@ -53,6 +56,7 @@ pub fn run() {
 
             let state = std::sync::Arc::new(Mutex::new(app_state));
             let lsp_manager = std::sync::Arc::new(Mutex::new(lsp::server::LspServerPool::new()));
+            let workflow_watcher = std::sync::Arc::new(Mutex::new(WorkflowStateWatcher::new()));
             let port = mcp_api::start_api(
                 app.handle().clone(),
                 state.clone(),
@@ -61,9 +65,34 @@ pub fn run() {
             state.lock().unwrap().mcp_api_port = port;
 
             // Tauri commands use State<'_, Arc<Mutex<AppState>>>
-            app.manage(state);
+            app.manage(state.clone());
             app.manage(lsp_manager);
+            app.manage(workflow_watcher.clone());
             app.manage(std::sync::Arc::new(git_provider::GitProviderRegistry::new()));
+
+            // Register workflow-state watchers for every workspace already on
+            // disk. Without this, workspaces loaded from `workspaces.json` on
+            // startup get no file watcher, so subsequent edits to their
+            // .workflow-state.json don't propagate to the kanban until the
+            // user re-binds the JJ path.
+            {
+                let app_handle = app.handle().clone();
+                let watchers_to_register: Vec<(String, std::path::PathBuf)> = {
+                    let st = state.lock().unwrap();
+                    st.workspaces
+                        .values()
+                        .filter_map(|ws| {
+                            let dir = ws.jj_workspace_path.clone()?;
+                            Some((ws.id.clone(), dir.join(".workflow-state.json")))
+                        })
+                        .collect()
+                };
+                if let Ok(mut watcher) = workflow_watcher.lock() {
+                    for (ws_id, ws_state_path) in watchers_to_register {
+                        watcher.watch(ws_id, ws_state_path, app_handle.clone(), state.clone());
+                    }
+                }
+            }
 
             #[cfg(target_os = "macos")]
             {
@@ -84,12 +113,15 @@ pub fn run() {
             commands::repo::remove_repo,
             commands::repo::list_repos,
             // workspace
-            commands::workspace::create_workspace,
-            commands::workspace::create_workspace_from_pr,
-            commands::workspace::create_combo_workspace,
+            commands::workspace::bind_workspace,
+            commands::workspace::discover_workspaces,
+            commands::workspace::advance_phase,
+            commands::workspace::update_jj_workspace_path,
             commands::workspace::remove_workspace,
             commands::workspace::list_workspaces,
             commands::workspace::rename_branch,
+            commands::workspace::get_workflow_state,
+            commands::workspace::clear_session,
             // files
             commands::files::list_directory,
             commands::files::read_file,
@@ -102,6 +134,7 @@ pub fn run() {
             commands::files::read_repo_file,
             commands::files::list_repo_directory,
             commands::files::write_repo_file,
+            commands::files::open_file,
             // git
             commands::git::get_changed_files,
             commands::git::get_diff,
@@ -128,6 +161,7 @@ pub fn run() {
             commands::github::gh_pr_merge,
             commands::github::list_repo_prs,
             commands::github::get_pr_detail,
+            commands::github::get_pr_review_activity,
             // jira
             commands::jira::get_jira_issues,
             // agent
@@ -139,6 +173,9 @@ pub fn run() {
             commands::agent::stop_agent,
             commands::agent::generate_commit_message,
             commands::agent::suggest_replies,
+            commands::agent::detect_phase_completion,
+            commands::agent::classify_agent_blocker,
+            commands::agent::kill_setup_agent,
             commands::agent::prioritize_todos,
             commands::agent::determine_dependencies,
             commands::agent::interpret_autopilot_command,
@@ -194,6 +231,8 @@ pub fn run() {
             commands::lsp::lsp_rename,
             // system
             commands::system::get_system_resources,
+            commands::system::check_required_tools,
+            commands::system::validate_frndos_root,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

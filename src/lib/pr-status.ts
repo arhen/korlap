@@ -69,7 +69,8 @@ export async function refreshPrStatus(wsId: string, prStatusMap: SvelteMap<strin
       prev.additions === pr.additions &&
       prev.deletions === pr.deletions &&
       prev.title === pr.title &&
-      prev.ahead_by === pr.ahead_by
+      prev.ahead_by === pr.ahead_by &&
+      prev.review_decision === pr.review_decision
     ) {
       return false; // No change — skip reactive update
     }
